@@ -2,7 +2,7 @@
 
 const byId = id => document.getElementById(id);
 const zh = {
-  logout:'退出', heading:'搜索并导出数据', intro:'发起搜索、查看结果，并下载 CSV 或 JSONL。',
+  logout:'退出', research:'深度搜索', heading:'搜索并导出数据', intro:'发起搜索、查看结果，并下载 CSV 或 JSONL。',
   signin:'使用 Google 登录', limits:'免费额度为每日 5 次新任务，每月 30 次成功查询，均按 UTC 计算。',
   source:'数据源', language:'结果语言', english:'英语', chinese:'简体中文', mode:'搜索方式',
   cancel:'取消搜索', retry:'查看进度', keyword:'关键词', nearby:'附近商家', city:'城市', radius:'半径', search:'搜索',

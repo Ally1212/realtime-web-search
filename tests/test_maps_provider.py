@@ -179,7 +179,9 @@ class MapsDBTests(unittest.TestCase):
         self.owner=self.product.authenticate(self.account['api_key'],rate_limit=False)
         self.jobs=LocalJobStore(self.product.base)
         self.env=patch.dict(os.environ,{'SEARCHFLOW_MAPS_WORKER':'true'});self.env.start()
-        self.available=patch('realtime.google_local_jobs.availability',return_value={'enabled':True});self.available.start()
+        self.maps_config = {'enabled': True}
+        self.available = patch('realtime.maps_provider.config', return_value=self.maps_config)
+        self.available.start()
     def tearDown(self):
         self.env.stop();self.available.stop();self.product.base.pool.close();self.base.pool.close()
         with psycopg.connect(self.root) as db:db.execute(sql.SQL('DROP SCHEMA {} CASCADE').format(sql.Identifier(self.schema)))
@@ -282,6 +284,33 @@ class MapsDBTests(unittest.TestCase):
         self.assertEqual(self.product.usage(account['id'])['reserved'],0)
         self.assertEqual(self.submit('one'),self.submit('one'))
 
+    def test_configured_global_queue_accepts_100_jobs_across_spaces(self):
+        from realtime.maps_provider import availability
+
+        self.maps_config['global_active_limit'] = 100
+        self.assertEqual(availability()['global_active_limit'], 100)
+        query = dict(query='coffee', city='Singapore')
+        first_id = self.submit('first')
+        self.submit('second')
+        with self.assertRaises(ProductError) as caught:
+            self.submit('third')
+        self.assertEqual(caught.exception.code, 'concurrency_limit')
+
+        for number in range(49):
+            account = self.product.create_account(
+                dict(name=f'queue-space-{number}', monthly_limit=2, concurrency=2))
+            owner = self.product.authenticate(account['api_key'], rate_limit=False)
+            self.jobs.submit(owner, query, 'first')
+            self.jobs.submit(owner, query, 'second')
+
+        account = self.product.create_account(dict(name='overflow', monthly_limit=2, concurrency=2))
+        owner = self.product.authenticate(account['api_key'], rate_limit=False)
+        with self.assertRaises(ProductError) as caught:
+            self.jobs.submit(owner, query, 'overflow')
+        self.assertEqual(caught.exception.code, 'maps_queue_full')
+        self.assertEqual(self.product.usage(owner['id'])['reserved'], 0)
+        self.assertEqual(self.submit('first'), first_id)
+
     def test_concurrent_accounts_cannot_overbook_the_last_queue_slot(self):
         import threading
         from concurrent.futures import ThreadPoolExecutor
@@ -300,6 +329,132 @@ class MapsDBTests(unittest.TestCase):
         self.assertCountEqual(results,['accepted','maps_queue_full'])
         with self.product.base.connect() as db:
             self.assertEqual(db.execute("SELECT count(*) n FROM sf_google_local_jobs WHERE status='queued'").fetchone()['n'],4)
+
+    def test_parallel_runner_executes_100_bound_jobs_once_per_tick(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier, Event, Lock
+
+        from realtime.maps_worker import ParallelMapsRunner, active_maps_load
+        from realtime.middle_direct import SCHEMA as DIRECT_SCHEMA
+
+        self.maps_config['global_active_limit'] = 100
+        query = dict(query='coffee', city='Singapore')
+        for number in range(50):
+            account = self.product.create_account(
+                dict(name=f'execution-space-{number}', monthly_limit=2, concurrency=2))
+            owner = self.product.authenticate(account['api_key'], rate_limit=False)
+            self.jobs.submit(owner, query, f'maps-{number}-first')
+            self.jobs.submit(owner, query, f'maps-{number}-second')
+        with self.product.base.connect() as db:
+            db.execute(DIRECT_SCHEMA)
+            db.execute("""UPDATE sf_google_local_jobs SET status='running',started_at=now(),
+                middle_state=jsonb_build_object('task',jsonb_build_object('id',id::text))""")
+        self.assertEqual(active_maps_load(self.product.base), 100)
+        entered = Barrier(101)
+        release = Event()
+        lock = Lock()
+        executed = []
+
+        def advance(job, state):
+            self.assertEqual(state['task']['id'], str(job['id']))
+            with lock:
+                executed.append(job['id'])
+            entered.wait(timeout=30)
+            self.assertTrue(release.wait(timeout=30))
+
+        phases = Mock()
+        phases.advance.side_effect = advance
+        with ThreadPoolExecutor(max_workers=100) as executor:
+            runner = ParallelMapsRunner(self.product.base, phases, Mock(), 100, executor)
+            try:
+                runner.tick()
+                entered.wait(timeout=30)
+                runner.tick()
+                self.assertEqual(len(executed), 100)
+                self.assertEqual(len(set(executed)), 100)
+            finally:
+                release.set()
+            for future in runner.jobs.values():
+                future.result(timeout=10)
+
+    def test_parallel_runner_prepares_new_task_while_one_executes(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event
+
+        from realtime.maps_worker import ParallelMapsRunner
+        from realtime.middle_direct import SCHEMA as DIRECT_SCHEMA
+
+        first, second = self.submit('one'), self.submit('two')
+        with self.product.base.connect() as db:
+            db.execute(DIRECT_SCHEMA)
+        release = Event()
+        running = Event()
+        prepared = []
+
+        def advance(job, state, *, prepare_only=False):
+            if prepare_only:
+                self.assertIsNone(state)
+                self.jobs.save_middle_state(job, {'task': {'id': str(job['id'])}})
+                prepared.append(str(job['id']))
+                return
+            if str(job['id']) == first:
+                running.set()
+                self.assertTrue(release.wait(timeout=10))
+
+        phases = Mock()
+        phases.advance.side_effect = advance
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            runner = ParallelMapsRunner(self.product.base, phases, Mock(), 2, executor)
+            try:
+                runner.tick()
+                next(iter(runner.jobs.values())).result(timeout=10)
+                runner.tick()
+                runner.jobs[next(job_id for job_id in runner.jobs if str(job_id) == second)].result(timeout=10)
+                self.assertTrue(running.wait(timeout=10))
+                self.assertEqual(prepared, [first, second])
+                runner.tick()
+                self.assertEqual(len(runner.jobs), 2)
+            finally:
+                release.set()
+            for future in runner.jobs.values():
+                future.result(timeout=10)
+
+    def test_parallel_runner_dispatches_100_distinct_direct_tasks(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier, Event, Lock
+        from psycopg.types.json import Jsonb
+        from realtime.maps_worker import ParallelMapsRunner
+        from realtime.middle_direct import DirectTasks, SCHEMA as DIRECT_SCHEMA
+
+        with self.product.base.connect() as db:
+            db.execute(DIRECT_SCHEMA)
+            for number in range(100):
+                task_id = f'ctask_maps_{number}'
+                db.execute("INSERT INTO sf_middle_direct_tasks(task_id,source_platform,state) VALUES(%s,'google_maps',%s)",
+                           (task_id, Jsonb({'task': {'id': task_id}})))
+        entered, release, lock = Barrier(101), Event(), Lock()
+        executed = []
+        direct = DirectTasks(self.product.base, Mock(), source='google_maps')
+
+        def advance(state):
+            with lock:
+                executed.append(state['task']['id'])
+            entered.wait(timeout=30)
+            self.assertTrue(release.wait(timeout=30))
+
+        direct.advance = advance
+        with ThreadPoolExecutor(max_workers=100) as executor:
+            runner = ParallelMapsRunner(self.product.base, Mock(), direct, 100, executor)
+            try:
+                runner.tick()
+                entered.wait(timeout=30)
+                runner.tick()
+                self.assertEqual(len(executed), 100)
+                self.assertEqual(len(set(executed)), 100)
+            finally:
+                release.set()
+            for future in runner.direct_jobs.values():
+                future.result(timeout=10)
 
     def test_middle_worker_persists_private_state_and_charges_only_after_readback(self):
         from unittest.mock import Mock

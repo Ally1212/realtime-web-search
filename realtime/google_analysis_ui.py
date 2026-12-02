@@ -188,6 +188,8 @@ CARD_CSS = '''
 '''
 
 def extend(page):
+    from .analysis_module_ui import extend as analysis_modules
+
     analysis = '<section id="analysisView" class="analysis-workspace" hidden>'
     start = page.index(analysis) + len(analysis)
     end = page.index('<section id="monitorsView"', start)
@@ -205,4 +207,4 @@ def extend(page):
     assets = Path(__file__).with_name('assets')
     script = (assets / 'google-research-fetch.js').read_text() + (assets / 'google-analysis.js').read_text()
     assert marker in page
-    return page.replace(marker, script + '\n' + marker, 1)
+    return analysis_modules(page.replace(marker, script + '\n' + marker, 1))

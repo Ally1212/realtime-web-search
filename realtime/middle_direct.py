@@ -14,9 +14,10 @@ from uuid import NAMESPACE_URL, uuid5
 from psycopg.types.json import Jsonb
 from .product import ProductError
 from .proxy_pool import ProxyPool
+from .google_serp_domains import annotate, load_snapshot
 from .live_collection import (
     COLLECTION_ERROR_CODES, RETRYABLE_COLLECTION_CODES, WEB_DELIVERY_RESERVE_SECONDS, WEB_MAX_LIVE_SECONDS,
-    WEB_RECOVERY_ROUNDS, WebRateWait, blocked_web_pages, can_deliver_web_results, check_collection, collection_error,
+    WEB_RECOVERY_ROUNDS, WebRateWait, blocked_web_pages, can_deliver_web_results, check_collection, check_web_first_page, collection_error,
     needs_collection, recover_web_pages, retry_interval,
     wait_for_web_capacity,
 )
@@ -94,25 +95,33 @@ class DirectTasks:
         # and let the original website path perform fixed-version readback.
         with self.base.connect() as db:
             if self.platform == 'google_maps':
-                rows = db.execute("SELECT id,middle_state FROM sf_google_local_jobs WHERE status IN('queued','running') AND middle_state->'platform_task_ids' ? %s", (task['id'],)).fetchall()
+                rows = db.execute("""SELECT id,parameters,middle_state FROM sf_google_local_jobs
+                    WHERE status IN('queued','running') AND middle_state->'platform_task_ids' ? %s
+                    FOR UPDATE""", (task['id'],)).fetchall()
                 for row in rows:
                     state = row['middle_state']
                     if state['middle_query_id'] != task['payload']['live_query_id']:
                         raise ValueError('Website query identity differs')
                     from .middle_maps_contract import bound_maps_parameters, task_parameters
-                    params = db.execute('SELECT parameters FROM sf_google_local_jobs WHERE id=%s', (row['id'],)).fetchone()['parameters']
                     task_parameters(task, query_id=state['middle_query_id'], task_id=task['id'],
-                                    expected_parameters=bound_maps_parameters(params, state))
+                                    expected_parameters=bound_maps_parameters(row['parameters'], state))
+                    if state.get('task'):
+                        return False
                     state['task'] = task
                     db.execute('UPDATE sf_google_local_jobs SET middle_state=%s WHERE id=%s', (Jsonb(state), row['id']))
                     return False
             else:
-                rows = db.execute("SELECT id,response,parameters FROM sf_jobs WHERE status IN('queued','running') AND parameters->>'provider'='middle' AND response->'platform_task_ids' ? %s", (task['id'],)).fetchall()
+                rows = db.execute("SELECT id,status,response,parameters FROM sf_jobs WHERE parameters->>'provider'='middle' AND response->'platform_task_ids' ? %s", (task['id'],)).fetchall()
                 for row in rows:
                     state = row['response']
                     if state['middle_query_id'] != task['payload']['live_query_id']:
                         raise ValueError('Website query identity differs')
                     task_spec(task, self.config, source=row['parameters'].get('source', 'google_web'))
+                    if row['status'] not in ('queued', 'running'):
+                        self.collector.post('/v1/collection/tasks/'+task['id']+'/fail',
+                                            dict(agent_id=self.collector.agent_id,
+                                                 message='website_job_already_terminal', retry=False))
+                        return False
                     state['task'] = task
                     db.execute('UPDATE sf_jobs SET response=%s WHERE id=%s', (Jsonb(state), row['id']))
                     return False
@@ -134,7 +143,12 @@ class DirectTasks:
         return True
 
     def pulse(self, state):
-        result = self.collector.post('/v1/collection/tasks/'+state['task']['id']+'/heartbeat', dict(agent_id=self.collector.agent_id))
+        try:
+            result = self.collector.post('/v1/collection/tasks/'+state['task']['id']+'/heartbeat', dict(agent_id=self.collector.agent_id))
+        except RuntimeError as exc:
+            if getattr(exc, 'status_code', None) == 404:
+                raise ProductError('middle_task_missing', 'Previously claimed task is no longer available', 404) from exc
+            raise
         if result.get('control_signal', result.get('control')) in ('pause','cancel','stop'):
             self.stop(state)
             raise ProductError('middle_controlled', 'Task stopped by platform', 409)
@@ -210,6 +224,9 @@ class DirectTasks:
         source = self.source
         if self.platform == 'google_search' and task['payload'].get('conditions') == image_conditions():
             source = 'google_images'
+        if source == 'google_images':
+            from .image_collection_config import require_image_collection
+            require_image_collection()
         spec = task_spec(task, self.config, source=source)
         cid = state.get('campaign_id') or str(uuid5(NAMESPACE_URL, 'whale-direct:'+task['id']))
         with self.base.connect() as db:
@@ -243,6 +260,8 @@ class DirectTasks:
             self.save(state)
         rows = saved()
         errors = ()
+        if source == 'google_web':
+            check_web_first_page(rows, errors)
         stop_at = state['collection_deadline_at']
         if source == 'google_images':
             check_image_backoff(rows, deadline=stop_at, requested=spec['max_items'], now=time.time())
@@ -273,6 +292,7 @@ class DirectTasks:
         selections = selected_pages(candidates, source, spec['max_items'])
         count = sum(len(items) for _, items, _ in selections)
         if source == 'google_web':
+            check_web_first_page(rows, errors, before_delivery=True)
             wait_for_web_capacity(errors, state=state, count=count, requested=spec['max_items'],
                                   remaining=stop_at-time.time())
         deliver_saved = source == 'google_web' and can_deliver_web_results(
@@ -298,15 +318,20 @@ class DirectTasks:
             coverage['scope_complete'] = not state['image_partial']
             if state['image_partial'] and coverage['stop_reason'] == 'page_budget_exhausted':
                 coverage['stop_reason'] = 'image_scan_ended'
+        domain_snapshot = load_snapshot() if source == 'google_web' else None
+        domain_clock = datetime.now(timezone.utc)
         for row, selected, raw in selections:
             record = project(raw)
+            if source == 'google_web':
+                annotate(record, snapshot=domain_snapshot, now=domain_clock)
             record['page'] = row['page']
             record['quality_observation'] = observation_quality(record)
             record['delivery_scope'] = 'selected_link_observations'
             record['collection_coverage'] = coverage
             records = image_records(record) if deep_images else None
             for item in selected:
-                _, message = link_message(row,item,self.config,task['id'])
+                _, message = link_message(row, item, self.config, task['id'],
+                                          search_snapshot=source == 'google_web')
                 part, image_slice = next(records) if records is not None else (record, None)
                 message = bind_live_observation(message,query_id=task['payload']['live_query_id'],task_id=task['id'],
                                                 record=part,image_slice=image_slice)
@@ -317,6 +342,10 @@ class DirectTasks:
     def advance(self, state):
         from .middle_live_runtime import collection_result
         task = state['task']
+        if (self.platform == 'google_images' or
+                (self.platform == 'google_search' and task.get('payload', {}).get('conditions') == image_conditions())):
+            from .image_collection_config import require_image_collection
+            require_image_collection()
         self.pulse(state)
         if max(state.get('image_retry_at', 0), state.get('web_rate_retry_at', 0)) > time.time():
             return
@@ -430,12 +459,30 @@ class DirectTasks:
         self.save(state,'succeeded')
         LOG.info('direct task completed platform=%s task=%s documents=%s',self.platform,task['id'],len(rows))
 
-    def poll(self, *, allow_claim):
+    def ready_task(self, db):
+        from .image_collection_config import image_collection_enabled
+        retired_images = not image_collection_enabled()
+        return db.execute("""SELECT state FROM sf_middle_direct_tasks WHERE source_platform=%s
+            AND status='running'
+            AND (coalesce((state->>'retry_at')::timestamptz, now()) <= now()
+                 OR (%s AND state #> '{task,payload,conditions}' = %s))
+            ORDER BY (%s AND state #> '{task,payload,conditions}' = %s) DESC NULLS LAST,
+                     updated_at, task_id LIMIT 1""", (self.platform, retired_images, Jsonb(image_conditions()),
+                                                     retired_images, Jsonb(image_conditions()))).fetchone()
+
+    def has_ready(self):
         with self.base.connect() as db:
-            row = db.execute("""SELECT state FROM sf_middle_direct_tasks WHERE source_platform=%s
-                AND status='running'
-                AND coalesce((state->>'retry_at')::timestamptz, now()) <= now()
-                ORDER BY updated_at LIMIT 1""", (self.platform,)).fetchone()
+            return self.ready_task(db) is not None
+
+    def poll(self, *, allow_claim, report_load=True, task_id=None):
+        if task_id is not None:
+            allow_claim = False
+        if self.platform == 'google_images' or getattr(self, 'source', None) == 'google_images':
+            allow_claim = False
+        with self.base.connect() as db:
+            row = (db.execute("""SELECT state FROM sf_middle_direct_tasks WHERE task_id=%s
+                AND source_platform=%s AND status='running'""", (task_id, self.platform)).fetchone()
+                if task_id is not None else self.ready_task(db))
             if not row and allow_claim:
                 # A deferred task still owns the collector's platform lease.
                 allow_claim = not db.execute("""SELECT 1 FROM sf_middle_direct_tasks
@@ -443,8 +490,10 @@ class DirectTasks:
                     """, (self.platform,)).fetchone()
         if not row and allow_claim:
             from .middle_maps_contract import CAPABILITIES
-            capability_source = 'google_images' if self.platform == 'google_search' else self.source
+            capability_source = 'google_web' if self.platform == 'google_search' else self.source
             capabilities = CAPABILITIES if self.platform == 'google_maps' else collector_capabilities(capability_source)
+            if self.platform == 'google_search':
+                capabilities = list(dict.fromkeys([*capabilities, 'body']))
             tasks = self.collector.post('/v1/collection/tasks/claim',dict(agent_id=self.collector.agent_id,supported_task_types=['live_query'],supported_platforms=[self.platform],declared_capabilities=capabilities,limit=1)).get('tasks') or []
             if tasks and self.accept(tasks[0]):
                 with self.base.connect() as db:
@@ -452,11 +501,14 @@ class DirectTasks:
         if not row:
             return False
         state = row['state']
-        if state.get('retry_at') and datetime.fromisoformat(state['retry_at']) > datetime.now(timezone.utc):
+        from .image_collection_config import image_collection_enabled
+        retired_image = not image_collection_enabled() and state['task'].get('payload', {}).get('conditions') == image_conditions()
+        if not retired_image and state.get('retry_at') and datetime.fromisoformat(state['retry_at']) > datetime.now(timezone.utc):
             return False
         state.pop('retry_at', None)
         try:
-            self.collector.heartbeat(1)
+            if report_load:
+                self.collector.heartbeat(1)
             self.advance(state)
         except Exception as exc:
             code = getattr(exc,'code','')
@@ -473,7 +525,7 @@ class DirectTasks:
             upstream_failed = bool(deadline and isinstance(exc, ProductError) and code in COLLECTION_ERROR_CODES)
             invalid_task = code in ('middle_claim_mismatch', 'middle_conditions_mismatch',
                                     'invalid_parameter', 'invalid_query', 'invalid_trends_conditions',
-                                    'image_max_items_exceeded')
+                                    'image_max_items_exceeded', 'google_images_retired')
             if upstream_failed or invalid_task or (isinstance(exc,(ValueError,KeyError,TypeError)) and not isinstance(exc,ProductError)) or (code.startswith('maps_') and code not in ('maps_geocoder_unavailable',)) or code == 'middle_controlled':
                 self.stop(state)
                 if code != 'middle_controlled':
@@ -489,7 +541,7 @@ class DirectTasks:
                     self.collector.post('/v1/collection/tasks/'+state['task']['id']+'/fail',dict(agent_id=self.collector.agent_id,message=state.get('failure_message','SearchFlow direct collection rejected or failed'),retry=False))
                 state['stage'] = code or 'collection_failed'
                 self.save(state,'failed')
-            elif status == 409:
+            elif status == 409 or code == 'middle_task_missing':
                 # Completed POST can have succeeded before a lost response. Do
                 # not re-collect or claim completion; preserve it for diagnosis.
                 self.stop(state)

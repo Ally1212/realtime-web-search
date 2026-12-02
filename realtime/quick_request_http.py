@@ -48,10 +48,18 @@ def handle(handler, method, *, public=None):
             store = ProductStore(handler.config.database_url)
             browser = BrowserTasks(handler.headers, key)
             if parsed.path == LIST_PATH:
-                account = store.authenticate(key, rate_limit=False)
+                account = store.authenticate(key, rate_limit=False, touch=False)
                 list_request(handler, method, parsed.query, browser, store, account['id'], body, receipt, key)
                 return True
-            account = store.authenticate(key)
+            poll = re.fullmatch(r'/api/quick-request/([0-9a-f-]{36})', parsed.path)
+            if method == 'GET' and poll and not parsed.query:
+                jid = poll.group(1)
+                if not (browser.allows(jid) or hmac.compare_digest(handler.headers.get('X-Quick-Token', ''), receipt(key, jid))):
+                    raise ProductError('not_found', '任务不存在', 404)
+                account = store.authenticate(key, rate_limit=False, touch=False)
+                handler.send_json(store.quick_status(account['id'], jid, detail=True))
+                return True
+            account = store.authenticate(key, site_submission=(method == 'POST' and parsed.path == '/api/quick-request'))
         if parsed.path == '/api/quick-request/catalog' and method == 'GET' and not parsed.query:
             from .serp_console import REGIONS, NEWS_LOCALES
             from .customer_data import field_catalog
@@ -112,7 +120,8 @@ def handle(handler, method, *, public=None):
                 jid, reused = public.submit(lambda db: store.submit(account, payload, idem, handler.config, _db=db))
             else:
                 payload = middle_search_payload(payload)
-                jid, reused = store.submit(account, payload, idem, handler.config)
+                jid, reused = store.submit(account, payload, idem, handler.config,
+                                           site_queue=payload.get('source', 'google_web') in ('google_web', 'google_images'))
             result = {'id': jid, 'reused': reused}
             if key:
                 result['token'] = receipt(key, jid)
@@ -162,10 +171,7 @@ def handle(handler, method, *, public=None):
             from .customer_data import CustomerDataStore
             handler.send_json(CustomerDataStore(store, account['id']).job_data(jid, 'prd-v1'))
         else:
-            job = store.job(account['id'], jid)
-            if public is not None:
-                job = {name: job[name] for name in ('id', 'status', 'error_code')}
-            handler.send_json(job)
+            handler.send_json(store.quick_status(account['id'], jid, detail=True))
     except ProductError as exc:
         handler.send_json({'error': str(exc), 'code': exc.code}, exc.status)
     except DomainError as exc:

@@ -445,10 +445,16 @@ class Handler(BaseHTTPRequestHandler):
         return
 
 
+class WorkbenchHTTPServer(ThreadingHTTPServer):
+    # Keep a burst of 100 clients in the accept queue while the web process
+    # starts request threads. Job admission limits are enforced separately.
+    request_queue_size = 128
+
+
 def serve() -> None:
     from .product import start_service
     start_service(Handler.config, Handler.queue)
     host = os.getenv("WEB_HOST", "127.0.0.1")
     port = int(os.getenv("WEB_PORT", "8091"))
     print(f"Realtime web search listening on http://{host}:{port}", flush=True)
-    ThreadingHTTPServer((host, port), Handler).serve_forever()
+    WorkbenchHTTPServer((host, port), Handler).serve_forever()

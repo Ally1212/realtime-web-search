@@ -2,9 +2,10 @@
 from html import escape
 from pathlib import Path
 
+from . import google_research_ui
 from .maps_provider import CITIES, availability
 from .product import middle_images_enabled
-from .ui_icons import source_icon
+from .ui_icons import JS_ASSETS, source_icon
 
 ASSETS = Path(__file__).with_name('assets')
 FILES = {
@@ -25,6 +26,7 @@ PAGE = '''<!doctype html>
 <body>
 <header>
   <a href="/app" class="brand">SearchFlow</a>
+  <a href="/app/research" data-text="research">Deep search</a>
   <button id="language" type="button" class="quiet" aria-label="中文, switch to Simplified Chinese"><span lang="zh-CN">中文</span></button>
   <form method="post" action="/api/account/logout" id="logout" hidden><button class="quiet" data-text="logout">Sign out</button></form>
 </header>
@@ -93,19 +95,66 @@ PAGE = '''<!doctype html>
 </html>'''
 
 
-def page(config):
+def page(config, *, research=False):
+    footer = (PAGE[PAGE.index('<footer>'):]
+              .replace('href="PRIVACY"', f'href="{escape(config.privacy_url)}"')
+              .replace('href="TERMS"', f'href="{escape(config.terms_url)}"'))
+    if research:
+        head = PAGE[:PAGE.index('<header>')].replace('lang="en"', 'lang="zh-CN"')
+        head = head.replace('<script src="/app.js" defer></script>',
+                            '<link rel="stylesheet" href="/app/research.css">'
+                            '<script src="/app/research.js" defer></script>')
+        return (head + '<header><a href="/app" class="brand">SearchFlow</a><a href="/app">返回搜索</a></header>'
+                '<main><h1>搜索研究</h1><p id="notice" role="status"></p>'
+                + google_research_ui.section().replace('data-session="loading" hidden', 'data-session="loading"', 1)
+                + '</main>' + footer.replace('>Privacy<', '>隐私政策<').replace('>Terms<', '>使用条款<'))
     cities = ''.join(f'<option value="{escape(city)}" data-region="{REGIONS.get(city, "US")}">{escape(city)}</option>'
                      for city in CITIES)
-    return (PAGE.replace('>CITIES<', '>' + cities + '<')
+    return (PAGE[:PAGE.index('<footer>')].replace('>CITIES<', '>' + cities + '<')
             .replace('GOOGLE_MARK', source_icon('google_web', 18))
             .replace('MAPS_OPTION', '<option value="google_maps" translate="no">Google Maps</option>'
                      if availability()['enabled'] else '')
             .replace('IMAGES_OPTION', '<option value="google_images" translate="no">Google Images</option>'
-                     if middle_images_enabled() else '')
-            .replace('href="PRIVACY"', f'href="{escape(config.privacy_url)}"')
-            .replace('href="TERMS"', f'href="{escape(config.terms_url)}"'))
+                     if middle_images_enabled() else '') + footer)
+
+
+RESEARCH_STYLES = """
+:root{--line:#ddd;--muted:#525252;--blue:#174ea6;--green:#228049}
+header,main,footer{width:min(100% - 32px,1100px)}
+.panel{background:#fff;border:1px solid var(--line);border-radius:12px;padding:18px;margin-bottom:14px}
+.muted,.help{color:var(--muted);font-size:13px}
+fieldset{min-width:0} input,select{min-width:0}
+button{cursor:pointer;border:1px solid var(--line);background:#fff;color:#171717;padding:6px 12px}
+button:disabled{cursor:default;opacity:.5}
+.mi{width:16px;height:16px;vertical-align:middle;fill:currentColor}
+.kv-table,.gr-table{overflow-x:auto}table{width:100%;border-collapse:collapse}
+th,td{text-align:left;padding:8px;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+@media(max-width:480px){.gr-history-controls label,.gr-history-controls input{min-width:0;width:100%}}
+"""
+
+RESEARCH_HELPERS = r"""
+const $=id=>document.getElementById(id);
+const esc=value=>String(value??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const time=value=>value?new Date(value).toLocaleString('zh-CN'):'未知';
+const fmt=value=>value==null?'未知':Number(value).toLocaleString('zh-CN');
+const safeLink=value=>{try{const url=new URL(value);return ['https:','http:'].includes(url.protocol)?esc(url.href):'#'}catch{return '#'}};
+function notice(message,error=false){$('notice').textContent=message;$('notice').dataset.error=String(error);}
+function productTable(headers,rows){
+  return '<div class="gr-table"><table><thead><tr>'+headers.map(h=>'<th scope="col">'+esc(h)+'</th>').join('')
+    +'</tr></thead><tbody>'+rows.join('')+'</tbody></table></div>';
+}
+function saveBlob(blob,filename){
+  const url=URL.createObjectURL(blob),a=document.createElement('a');a.href=url;a.download=filename;a.click();
+  setTimeout(()=>URL.revokeObjectURL(url),1000);
+}
+"""
 
 
 def asset(path):
+    if path == '/app/research.css':
+        return (google_research_ui.CSS + RESEARCH_STYLES).encode(), 'text/css; charset=utf-8'
+    if path == '/app/research.js':
+        code = JS_ASSETS + RESEARCH_HELPERS + google_research_ui.JS + '\nloadGoogleResearch();'
+        return code.encode(), 'text/javascript; charset=utf-8'
     filename, mime = FILES[path]
     return (ASSETS / filename).read_bytes(), mime

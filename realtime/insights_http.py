@@ -32,8 +32,11 @@ def body(handler):
         raise InsightError('invalid_body','JSON无效、重复字段或非有限数字') from None
 
 
-def handle(handler,method,service,tenant):
+def handle(handler,method,service,tenant,*,site=False):
     parsed=urlparse(handler.path);path=parsed.path
+    if site:
+        from .site_insights import PREFIX
+        path = '/v1/insights' + path[len(PREFIX):]
     q=parse_qs(parsed.query,keep_blank_values=True)
     if any(len(v)!=1 for v in q.values()):
         raise InsightError('invalid_parameter','不接受重复查询参数')
@@ -49,7 +52,11 @@ def handle(handler,method,service,tenant):
         if method=='GET':
             result=service.list_datasets(tenant)
         elif method=='POST':
-            result=service.create_dataset(tenant,body(handler),intent)
+            data = body(handler)
+            filters = data.get('filters')
+            if site and isinstance(filters, dict) and filters.get('scope', 'public') != 'public':
+                raise InsightError('invalid_scope','共享分析仅能读取公开采集历史。',403)
+            result=service.create_dataset(tenant,data,intent)
             handler.send_json(result,201);return
         else:
             raise InsightError('method_not_allowed','方法不支持',405)

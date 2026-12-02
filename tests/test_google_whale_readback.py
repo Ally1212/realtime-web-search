@@ -129,6 +129,24 @@ class WhaleReadbackTests(unittest.TestCase):
         self.session.request.side_effect = [response(200, {'documents': [{'document_id': 'wrong'}]})]
         with self.assertRaises(DomainError): self.client.verify_many([TARGET])
 
+    def test_opt_in_body_read_returns_only_verified_pinned_versions(self):
+        document = self.document['document']
+        self.version['versions'][0]['body'] = 'actual standard body'
+        self.session.request.side_effect = [
+            response(200, {'documents': [{'document_id': 'doc-1', 'document': document}]}),
+            response(200, self.version)]
+        outcomes = self.client.read_pinned_many([TARGET], include_body=True)
+        self.assertEqual(outcomes[0]['version']['body'], 'actual standard body')
+        self.assertTrue(outcomes[0]['proof']['version_readable'])
+        self.assertTrue(self.session.request.call_args.kwargs['json']['include_body'])
+        self.session.request.side_effect = [
+            response(200, {'documents': [{'document_id': 'doc-1',
+                'document': {**document, 'dataset_id': 'wrong'}}]}), response(200, self.version)]
+        self.assertEqual(self.client.read_pinned_many([TARGET]), [{'error': 'source_error'}])
+        self.assertFalse(self.session.request.call_args.kwargs['json']['include_body'])
+        with self.assertRaises(DomainError):
+            self.client.read_pinned_many([TARGET], include_body=1)
+
     def test_batch_document_reads_split_at_fifty(self):
         targets = [ReadbackTarget(f'doc-{i}', f'v-{i}', 'data', 'google_search') for i in range(51)]
         docs = [{'document_id': t.document_id, 'document': {'id': t.document_id,

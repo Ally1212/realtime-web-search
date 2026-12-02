@@ -1,3 +1,5 @@
+from datetime import datetime, timezone
+import threading
 import unittest
 from unittest.mock import Mock, MagicMock, patch
 
@@ -6,6 +8,49 @@ from realtime.free_google import GoogleTransport
 
 
 class FreeGoogleTests(unittest.TestCase):
+    def test_verified_locale_must_pass_exit_preflight_before_any_google_request(self):
+        session = Mock()
+        with patch('realtime.free_google.requests.Session', return_value=session), \
+             patch('realtime.google_serp_egress.verify_exit', side_effect=GoogleBlocked('google_region_mismatch')):
+            transport = GoogleTransport(5, 'en', '', validate_target_dns=False)
+            transport.require_locale_evidence = True
+            with self.assertRaises(GoogleBlocked) as error:
+                transport.openserp('battery', 1, 'http://relay:19001', 'exit-1')
+        self.assertEqual(error.exception.reason, 'google_region_mismatch')
+        session.get.assert_not_called()
+
+    def test_realtime_openserp_rejects_missing_or_drifting_locale_evidence(self):
+        for final_url in (None, 'https://www.google.com.hk/search?q=battery&gl=us&hl=en',
+                          'https://www.google.com/search?q=battery&gl=us&hl=en'):
+            with self.subTest(final_url=final_url):
+                session = Mock()
+                response = self._openserp_response(session, page=1, query='battery')
+                original = response.json.side_effect
+
+                def payload():
+                    result = original()
+                    result['query'].update(region='US', lang='EN')
+                    if final_url:
+                        result['meta']['search_observation'] = dict(final_url=final_url)
+                    return result
+
+                response.json.side_effect = payload
+                evidence = dict(exit_country='US', egress_ref='a' * 64,
+                                exit_verified_at=datetime.now(timezone.utc).isoformat(),
+                                verification_method='provider_exit_probe')
+                with patch('realtime.free_google.requests.Session', return_value=session), \
+                     patch('realtime.google_serp_egress.verify_exit', return_value=evidence):
+                    transport = GoogleTransport(5, 'en', '', validate_target_dns=False)
+                    transport.require_locale_evidence = True
+                    if final_url and 'google.com/search' in final_url:
+                        self.assertTrue(transport.openserp('battery', 1, None, None))
+                        self.assertEqual(transport.last_serp_response['locale_observation']['status'], 'verified')
+                    else:
+                        with self.assertRaises(GoogleBlocked) as error:
+                            transport.openserp('battery', 1, None, None)
+                        self.assertIn(error.exception.reason, ('serp_locale_unverified', 'google_region_mismatch'))
+                self.assertEqual(session.get.call_args.kwargs['params']['google_realtime'], 'true')
+
     def test_openserp_duplicate_urls_keep_distinct_saved_occurrences(self):
         session=Mock()
         items=[dict(type='organic',engine='google',title='First',url='https://example.org/a',rank=1),
@@ -15,10 +60,116 @@ class FreeGoogleTests(unittest.TestCase):
             transport=GoogleTransport(5,'zh','',validate_target_dns=False)
             results=transport.openserp('人工智能',3,None,None)
         self.assertEqual(len(results),1)
+        self.assertNotIn('google_realtime', session.get.call_args.kwargs['params'])
         saved=transport.last_serp_response
         self.assertEqual([r['title'] for r in saved['organic_results']],['First','Second'])
         self.assertEqual(len(saved['upstream_response']['results']),2)
         self.assertFalse(saved['upstream_response_capture']['verbatim_http_body_retained'])
+
+    def test_realtime_resolves_independent_wrappers_together_and_keeps_rank_order(self):
+        search_session = Mock()
+        wrapper = 'https://www.google.com/goto?token='
+        items = [dict(type='organic', engine='google', title=str(rank), rank=rank, url=url)
+                 for rank, url in enumerate((wrapper + 'a', 'https://example.org/direct',
+                                             wrapper + 'b', wrapper + 'a'), 1)]
+        response = self._openserp_response(search_session, results=items, page=1, query='battery')
+        original_payload = response.json.side_effect
+
+        def payload():
+            result = original_payload()
+            result['query'].update(region='US', lang='EN')
+            result['meta']['search_observation'] = {
+                'final_url': 'https://www.google.com/search?q=battery&gl=us&hl=en',
+            }
+            return result
+
+        response.json.side_effect = payload
+        evidence = dict(exit_country='US', egress_ref='a' * 64, exit_verified_at=datetime.now(timezone.utc).isoformat(),
+                        verification_method='provider_exit_probe')
+        together = threading.Barrier(2, timeout=2)
+        redirect_sessions = [MagicMock(), MagicMock()]
+        for session in redirect_sessions:
+            session.__enter__.return_value = session
+        observed = {}
+
+        def redirect(session, url, proxy_url, *, deadline):
+            observed[url] = (session, proxy_url, deadline)
+            together.wait()
+            return 'https://example.org/' + url[-1]
+
+        transport = GoogleTransport(5, 'en', '', validate_target_dns=False)
+        transport.require_locale_evidence = True
+        proxy = 'http://relay:19001'
+        with patch('realtime.free_google.requests.Session', side_effect=[search_session, *redirect_sessions]), \
+             patch('realtime.google_serp_egress.verify_exit', return_value=evidence), \
+             patch.object(transport, '_resolve_google_goto', side_effect=redirect) as resolve:
+            results = transport.openserp('battery', 1, proxy, 'exit-1')
+
+        self.assertEqual([item.url for item in results], [
+            'https://example.org/a', 'https://example.org/direct', 'https://example.org/b'])
+        self.assertEqual([item['position'] for item in transport.last_serp_response['organic_results']], [1, 2, 3, 4])
+        self.assertEqual(resolve.call_count, 2)
+        self.assertEqual({entry[0] for entry in observed.values()}, set(redirect_sessions))
+        self.assertEqual({entry[1] for entry in observed.values()}, {proxy})
+        self.assertEqual(len({entry[2] for entry in observed.values()}), 1)
+
+    def test_realtime_wrappers_discard_destinations_after_the_shared_deadline(self):
+        transport = GoogleTransport(5, 'en', '')
+        wrapper = 'https://www.google.com/goto?token=a'
+        destination = 'https://example.org/late'
+        for finished, expected in ((9, ({wrapper: destination}, 1)), (11, ({wrapper: ''}, 0))):
+            with self.subTest(finished=finished), \
+                 patch('realtime.free_google.requests.Session') as session, \
+                 patch('realtime.free_google.time.monotonic', side_effect=[8, 8, finished]), \
+                 patch.object(transport, '_resolve_google_goto', return_value=destination):
+                resolved = transport._resolve_openserp_wrappers(
+                    [wrapper], 'http://relay:19001', deadline=10, search_deadline=8)
+                self.assertEqual(resolved, expected)
+                session.assert_called_once()
+        with patch('realtime.free_google.requests.Session') as session, \
+             patch('realtime.free_google.time.monotonic', return_value=10):
+            self.assertEqual(transport._resolve_openserp_wrappers(
+                [wrapper], None, deadline=10, search_deadline=8), ({}, 0))
+        session.assert_not_called()
+
+    def test_bounded_web_search_resolves_distinct_wrappers_together(self):
+        search_session = Mock()
+        first = 'https://www.google.com/goto?token=a'
+        second = 'https://www.google.com/goto?token=b'
+        rows = [dict(type='organic', engine='google', title=str(rank), rank=rank, url=url)
+                for rank, url in enumerate((first, 'https://example.org/direct', second, first), 1)]
+        self._openserp_response(search_session, results=rows, page=1, query='battery')
+        together = threading.Barrier(2, timeout=2)
+
+        def resolve(url, **options):
+            self.assertFalse(options['allow_redirects'])
+            self.assertEqual(options['proxies']['https'], 'http://relay:19001')
+            together.wait()
+            return Mock(status_code=302, headers={'Location': 'https://example.org/' + url[-1]})
+
+        redirects = [MagicMock(), MagicMock()]
+        for session in redirects:
+            session.__enter__.return_value = session
+            session.get.side_effect = resolve
+
+        transport = GoogleTransport(5, 'en', '', validate_target_dns=False)
+        with patch('realtime.free_google.requests.Session', side_effect=[search_session, *redirects]), \
+             patch('realtime.free_google.time.time', return_value=1000):
+            results = transport.openserp('battery', 1, 'http://relay:19001', 'exit-1',
+                                        collection_stop_at=1040)
+
+        self.assertEqual([row.url for row in results], [
+            'https://example.org/a', 'https://example.org/direct', 'https://example.org/b'])
+        self.assertEqual([row.serp_fields['position'] for row in results], [1, 2, 3])
+        self.assertNotIn('google_realtime', search_session.get.call_args.kwargs['params'])
+        search_session.get.assert_called_once()
+        for session in redirects:
+            session.get.assert_called_once()
+            session.__exit__.assert_called_once()
+        counts = transport.last_serp_response['upstream_metadata']['organic_link_counts']
+        self.assertEqual(counts['wrapped'], 3)
+        self.assertEqual(counts['resolved'], 3)
+        self.assertEqual(counts['resolved_after_search_deadline'], 0)
 
     def test_upstream_json_projection_preserves_unknown_fields_but_filters_credentials(self):
         from realtime.serp_fields import response_envelope
@@ -126,6 +277,7 @@ class FreeGoogleTests(unittest.TestCase):
         with patch("realtime.free_google.requests.Session", return_value=session), \
              patch("realtime.free_google.public_result", side_effect=lambda url: url.startswith("https://example.com/")):
             transport = GoogleTransport(5, "en", "")
+            transport.capture_keyword_observations = True
             parsed = transport.openserp("Target", 1, "http://proxy.example:80", None)
         self.assertEqual([row.url for row in parsed], ["https://example.com/target"])
         self.assertEqual(session.get.call_count, 3)
@@ -137,6 +289,12 @@ class FreeGoogleTests(unittest.TestCase):
         self.assertEqual(transport.last_serp_response["upstream_metadata"]["organic_link_counts"],
                          {"observed": 2, "wrapped": 2, "resolved": 1, "saved": 1})
         self.assertEqual(transport.last_evidence["resolved_google_results"], 1)
+        observations = transport.last_serp_response["search_observations"]
+        self.assertEqual([(row["title"], row["observed_url"], row["target_url"], row["resolution_status"])
+                          for row in observations], [
+            ("Target", "https://www.google.com/goto?token=1", "https://example.com/target", "resolved"),
+            ("Blocked", "https://www.google.com/goto?token=2", None, "unresolved"),
+        ])
 
     def test_google_goto_waits_for_google_prescribed_same_origin_refresh_once(self):
         transport = GoogleTransport(5, 'en', '', validate_target_dns=False)
@@ -168,6 +326,41 @@ class FreeGoogleTests(unittest.TestCase):
                     sleep.assert_not_called()
                     session.get.assert_called_once()
 
+    def test_live_openserp_resolves_links_after_search_timeout_within_collection_budget(self):
+        for collection_seconds, expected in ((90, 3), (21, 1)):
+            with self.subTest(collection_seconds=collection_seconds):
+                session = MagicMock()
+                results = [
+                    {"type": "organic", "engine": "google", "title": str(index),
+                     "url": f"https://www.google.com/goto?token={index}"}
+                    for index in range(3)
+                ]
+                response = self._openserp_response(session, results=results, page=1, query="Target")
+                elapsed = 0
+
+                def get(url, **kwargs):
+                    nonlocal elapsed
+                    if url.endswith('/search'):
+                        elapsed += 18
+                        return response
+                    self.assertLess(elapsed, collection_seconds)
+                    elapsed += min(3, kwargs['timeout'])
+                    return Mock(status_code=302,
+                                headers={'Location': f'https://example.com/{url[-1]}'})
+
+                session.get.side_effect = get
+                with patch('realtime.free_google.requests.Session', return_value=session), \
+                     patch('realtime.free_google.time.monotonic', side_effect=lambda: elapsed), \
+                     patch('realtime.free_google.time.time', side_effect=lambda: 1000 + elapsed):
+                    transport = GoogleTransport(5, 'en', '', validate_target_dns=False,
+                                                openserp_request_timeout_seconds=20)
+                    parsed = transport.openserp('Target', 1, None, None,
+                                                collection_stop_at=1000 + collection_seconds)
+                self.assertEqual(len(parsed), expected)
+                counts = transport.last_serp_response['upstream_metadata']['organic_link_counts']
+                self.assertEqual(counts['resolved_after_search_deadline'], expected)
+                self.assertEqual(session.get.call_count, 1 + expected)
+
     def test_openserp_maps_captcha_without_exposing_error_body(self):
         session = MagicMock()
         response = session.get.return_value
@@ -183,6 +376,20 @@ class FreeGoogleTests(unittest.TestCase):
         self.assertTrue(error.exception.captcha)
         self.assertEqual(transport.last_evidence["classification"], "captcha")
         self.assertNotIn("do not store", str(transport.last_evidence))
+
+    def test_openserp_retains_web_retry_after_as_an_absolute_timestamp(self):
+        session = MagicMock()
+        response = session.get.return_value
+        response.status_code = 429
+        response.content = b'{}'
+        response.headers = {'Retry-After': '240'}
+        response.json.return_value = {}
+        with patch('realtime.free_google.requests.Session', return_value=session), \
+             patch('realtime.free_google.time.time', return_value=1000):
+            transport = GoogleTransport(5, 'en', '')
+            with self.assertRaisesRegex(GoogleBlocked, 'google_http_429'):
+                transport.openserp('AI', 1, None, None)
+        self.assertEqual(transport.last_serp_response['web_rate_limit'], {'retry_at': 1240})
 
     def test_browser_watchdog_bounds_failure_and_keeps_credentials_out_of_argv(self):
         import subprocess

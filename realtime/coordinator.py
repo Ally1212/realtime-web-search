@@ -10,6 +10,8 @@ from .discovery import SearchDiscovery
 from .fetcher import LiveDocument, LiveFetcher
 from .search import SearchIndex
 from .state import StateStore
+from .campaign_store import CampaignStore
+from .search_budget import SearchBudget
 
 
 def _now() -> str:
@@ -32,6 +34,8 @@ class CrawlCoordinator:
         try:
             discovery = SearchDiscovery(
                 self.config.request_timeout,
+                search_budget=SearchBudget(CampaignStore(self.config.database_url, initialize=False)),
+                search_budget_owner_ref=str(job_id),
                 providers=self.config.google_free_providers,
                 openserp_url=self.config.openserp_url,
                 openserp_request_timeout_seconds=self.config.openserp_request_timeout_seconds,

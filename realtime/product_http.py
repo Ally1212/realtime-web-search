@@ -26,6 +26,9 @@ def openapi():
         'trends_mode':{'type':'string','enum':['keyword','regional_hotlist'],
                        'description':'默认关键词趋势；地区热榜需显式选择 regional_hotlist。'},
         'provider':{'type':'string','enum':['middle'],'default':'middle'}}}
+    from .product import middle_images_enabled
+    if middle_images_enabled():
+        search['properties']['source']['enum'].append('google_images')
     def op(summary, method='get', body=None, code='200'):
         v={'summary':summary,'responses':{code:{'description':'成功'},'400':{'description':'参数无效'},'422':{'description':'不支持关键词趋势；地区热榜需显式声明模式'},'401':{'description':'密钥无效'},'429':{'description':'限流、并发或额度已满'}}}
         if body:v['requestBody']={'required':True,'content':{'application/json':{'schema':body}}}
@@ -39,7 +42,7 @@ def openapi():
     for path, methods in paths.items():
         if '{id}' in path:
             for v in methods.values():v.setdefault('parameters',[]).append({'in':'path','name':'id','required':True,'schema':{'type':'string','format':'uuid'}})
-    document = {'openapi':'3.0.3','info':{'title':'SearchFlow API','version':'1.2.0','description':'异步搜索和完整数据交付；不保证每次新采或上游成功。所有请求还需站点访问凭据。'},'servers':[{'url':'/'}],'security':[{'bearerAuth':[], 'siteAccess':[]}],'components':{'securitySchemes':{'bearerAuth':{'type':'http','scheme':'bearer'}, 'siteAccess':{'type':'apiKey','in':'header','name':'X-SearchFlow-Access-Key'}, 'adminAuth':{'type':'http','scheme':'bearer','description':'管理密钥；客户密钥不可替代'}}},'paths':paths}
+    document = {'openapi':'3.0.3','info':{'title':'SearchFlow API','version':'1.2.0','description':'异步搜索和数据交付。数据接口使用客户 API 密钥，其他接口的凭据见各操作定义。'},'servers':[{'url':'/'}],'security':[{'bearerAuth':[], 'siteAccess':[]}],'components':{'securitySchemes':{'bearerAuth':{'type':'http','scheme':'bearer'}, 'siteAccess':{'type':'apiKey','in':'header','name':'X-SearchFlow-Access-Key'}, 'adminAuth':{'type':'http','scheme':'bearer','description':'管理密钥；客户密钥不可替代'}}},'paths':paths}
     local_job = {'type':'object','additionalProperties':False,'properties':{
         'mode':{'type':'string','enum':['text','nearby'],'default':'text'},
         'query':{'type':'string','maxLength':300},
@@ -66,34 +69,36 @@ def openapi():
         {'in':'query','name':'region','schema':{'type':'string','enum':capability_payload()['regions'],'default':'US'}}]
     from .customer_schema import extend_openapi
     from .maps_schema import extend_openapi as maps_openapi
-    return maps_openapi(extend_openapi(document))
+    from .api_guide import extend_contract
+    document = extend_contract(maps_openapi(extend_openapi(document)))
+    for path, operations in document['paths'].items():
+        if is_customer_data_api(path):
+            for operation in operations.values():
+                operation.setdefault('security', [{'bearerAuth': []}])
+    return document
+
+
+def is_customer_data_api(path):
+    data_prefixes = ('/v1/search', '/v1/jobs', '/v1/data/', '/v1/google/local/',
+                     '/v1/google/legacy-data', '/v1/google/legacy-delivery',
+                     '/v1/usage', '/v1/keys', '/v1/capabilities', '/v1/docs')
+    excluded = {'/v1/jobs/{id}/pause', '/v1/jobs/{id}/resume', '/v1/data/quality', '/v1/data/delivery'}
+    return path.startswith(data_prefixes) and path not in excluded
 
 
 def data_openapi():
-    """Public catalog for the data-only API workspace.
-
-    Legacy operator, monitoring and analysis routes remain implemented for
-    existing deployments, but are deliberately not offered in this catalog.
-    """
-    document = openapi()
-    data_prefixes = (
-        '/v1/search', '/v1/jobs', '/v1/data/', '/v1/google/local/',
-        '/v1/google/places/', '/v1/google/legacy-data',
-        '/v1/google/legacy-delivery', '/v1/usage', '/v1/keys',
-    )
-    document['paths'] = {
-        path: operations for path, operations in document['paths'].items()
-        if path.startswith(data_prefixes) and not path.startswith('/v1/google/places/')
-    }
+    """Public catalog for the essential data workflows."""
+    from .api_guide import essential_data_catalog
+    document = essential_data_catalog(openapi())
     document['info'] = {
         **document['info'],
         'title': 'SearchFlow Data API',
-        'description': (
-            '搜索、地点、历史记录、文件导出与数据订阅接口。'
-            '当前目录不包含数据分析、排名报告、洞察、监测或工作台管理服务。'
-        ),
+        'description': '提交采集任务，读取历史和任务结果，导出文件或订阅已有数据。',
     }
-    document['components']['securitySchemes'].pop('adminAuth', None)
+    document['security'] = [{'bearerAuth': []}]
+    schemes = document['components']['securitySchemes']
+    schemes.pop('adminAuth', None)
+    schemes.pop('siteAccess', None)
     return document
 
 
@@ -147,7 +152,12 @@ def handle(handler, method):
             handler.send_json(payload);return True
         if path=='/v1/openapi.json' and method=='GET':
             catalog=parse_qs(parsed.query).get('catalog',[''])[0]
-            handler.send_json(data_openapi() if catalog=='data' else openapi());return True
+            from .api_guide import catalog_document
+            handler.send_json(catalog_document(catalog, data_openapi if catalog=='data' else openapi));return True
+        if path=='/v1/docs' and method=='GET':
+            from .api_guide import guide_text
+            handler.send_body(guide_text().encode('utf-8'), 'text/plain; charset=utf-8')
+            return True
         if os.getenv('SEARCHFLOW_PRODUCT_ENABLED')!='true':
             raise ProductError('product_disabled','产品模块尚未启用',503)
         store=ProductStore(handler.config.database_url)
@@ -181,14 +191,20 @@ def handle(handler, method):
         params = query_parameters(parse_qs(parsed.query, keep_blank_values=True))
         status=200
         if path=='/v1/search' and method=='POST':
-            jid,reused=store.submit(account,middle_search_payload(body(handler)),handler.headers.get('Idempotency-Key'),handler.config)
+            search=middle_search_payload(body(handler))
+            jid,reused=store.submit(account,search,handler.headers.get('Idempotency-Key'),handler.config,
+                                    site_queue=search.get('source','google_web')=='google_web')
             result=dict(id=jid,reused=reused,status_url='/v1/jobs/'+jid);status=202
+            result['poll_url']=result['status_url']+'/status'
         elif path=='/v1/search/batch' and method=='POST':
             batch = body(handler)
             if not isinstance(batch, dict) or set(batch) != {'searches'} or not isinstance(batch['searches'], list):
                 raise ProductError('invalid_parameter', '批量请求仅支持 searches 数组')
             batch = {'searches': [middle_search_payload(item) for item in batch['searches']]}
-            result=store.submit_batch(account,batch,handler.headers.get('Idempotency-Key'),handler.config);status=202
+            result=store.submit_batch(account,batch,handler.headers.get('Idempotency-Key'),handler.config,
+                                      durable_web_queue=True);status=202
+            for job in result['jobs']:
+                job['poll_url']=job['status_url']+'/status'
         elif path=='/v1/usage' and method=='GET':result=store.usage(aid)
         elif path=='/v1/jobs' and method=='GET':
             from .customer_jobs import list_jobs
@@ -204,8 +220,15 @@ def handle(handler, method):
         elif m:=re.fullmatch(r'/v1/keys/([^/]+)/revoke',path):
             if method!='POST':raise ProductError('method_not_allowed','请使用 POST',405)
             store.revoke(aid,m[1]);result={'revoked':True}
-        elif m:=re.fullmatch(r'/v1/jobs/([^/]+)(?:/(cancel|export|data|progress|pause|resume))?',path):
+        elif m:=re.fullmatch(r'/v1/jobs/([^/]+)(?:/(cancel|export|data|progress|status|pause|resume))?',path):
             if m[2]=='cancel' and method=='POST':result=store.cancel(aid,m[1])
+            elif m[2]=='status' and method=='GET':
+                if params:raise ProductError('invalid_parameter','状态查询不支持查询参数')
+                result=store.quick_status(aid,m[1])
+                if result['result_ready']:
+                    job_url = f"/v1/jobs/{result['id']}"
+                    result.update(data_url=job_url+'/data?field_contract=prd-v1',
+                                  export_url=job_url+'/export?profile=full&format=jsonl')
             elif m[2] in ('pause','resume') and method=='POST':
                 result=store.job_action(aid,m[1],m[2])
                 if m[2]=='resume':handler.queue.enqueue(result['campaign_id'],priority=True)

@@ -14,6 +14,7 @@ from .maps_provider import FAST_MAX_PLACES, prepare
 CAPABILITIES = ['identity', 'title', 'condition:location', 'condition:category']
 MAPS_DEEP_DEADLINE_SECONDS = 900
 COMPACT_SNAPSHOT_SCHEMA = 'searchflow-maps-query-3'
+PLACE_SNAPSHOT_SCHEMA = 'searchflow-maps-place-1'
 MAPS_MESSAGE_BUDGET = 900_000
 MAX_RAW_RESPONSE_BYTES = 16 * 1024 * 1024
 MAPS_SNAPSHOT_SCHEMAS = ('searchflow-maps-query-1', 'searchflow-maps-query-2', COMPACT_SNAPSHOT_SCHEMA)
@@ -21,6 +22,8 @@ MAPS_SNAPSHOT_SCHEMAS = ('searchflow-maps-query-1', 'searchflow-maps-query-2', C
 
 def maps_request(parameters):
     from .maps_provider import CITIES
+    max_items = parameters.get('max_places', FAST_MAX_PLACES)
+    deadline = MAPS_DEEP_DEADLINE_SECONDS if max_items > FAST_MAX_PLACES else 300
     if not parameters.get('location') and parameters.get('city') not in CITIES:
         # Resolve only in the single Maps Collector, not in every API process.
         if parameters['mode']!='text':
@@ -28,8 +31,7 @@ def maps_request(parameters):
         query=parameters['query'] + (' in '+parameters['city'] if parameters.get('city') else '')
         return dict(dataset_id='google_maps_raw', resource_kind='content', source_platforms=['google_maps'],
             query=query, language=parameters['language'], region=parameters['region'],
-            max_items=parameters.get('max_places',21),
-            deadline_seconds=MAPS_DEEP_DEADLINE_SECONDS if parameters.get('max_places',21)>FAST_MAX_PLACES else 300,conditions=[])
+            max_items=max_items, deadline_seconds=deadline, conditions=[])
     p = prepare(parameters)
     location = p['location']
     for key, bound in (('lat', 90), ('lng', 180)):
@@ -49,9 +51,7 @@ def maps_request(parameters):
         conditions.append(dict(fact_type='category', name='included_type', op='eq', value=p['included_type']))
     return dict(dataset_id='google_maps_raw', resource_kind='content',
                 source_platforms=['google_maps'], query=p['query'], language=p['language'],
-                region=p['region'], max_items=p.get('max_places',1),
-                deadline_seconds=MAPS_DEEP_DEADLINE_SECONDS if p.get('max_places',1)>FAST_MAX_PLACES else 300,
-                conditions=conditions)
+                region=p['region'], max_items=max_items, deadline_seconds=deadline, conditions=conditions)
 
 
 def verify_snapshot(snapshot, *, version_id, expected_payload, expected_hash):
@@ -62,7 +62,8 @@ def verify_snapshot(snapshot, *, version_id, expected_payload, expected_hash):
         payload = snapshot.get('platform_payload')
         if digest(payload) == expected_hash.removeprefix('sha256:'):
             return deepcopy(payload)
-        if (isinstance(expected_payload, dict) and expected_payload.get('schema_version') in MAPS_SNAPSHOT_SCHEMAS
+        if (isinstance(expected_payload, dict)
+                and expected_payload.get('schema_version') in (*MAPS_SNAPSHOT_SCHEMAS, PLACE_SNAPSHOT_SCHEMA)
                 and _same_json_numbers(payload, expected_payload)):
             # Deliver the hash-verified producer representation for deterministic
             # decompression, re-normalization and website exports.
@@ -88,6 +89,17 @@ def _place_summary(place):
     return {key: value for key, value in place.items() if key != 'source_fields'}
 
 
+def _unpack_raw(encoded, source_hash):
+    if not isinstance(encoded, str) or len(encoded) > MAPS_MESSAGE_BUDGET:
+        raise ValueError()
+    compressed = base64.b64decode(encoded, validate=True)
+    with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
+        raw_bytes = stream.read(MAX_RAW_RESPONSE_BYTES + 1)
+    if len(raw_bytes) > MAX_RAW_RESPONSE_BYTES or hashlib.sha256(raw_bytes).hexdigest() != source_hash:
+        raise ValueError()
+    return json.loads(raw_bytes)
+
+
 def snapshot_places(payload):
     """Restore full, scope-checked place records after immutable readback."""
     if payload.get('schema_version') != COMPACT_SNAPSHOT_SCHEMA:
@@ -95,15 +107,7 @@ def snapshot_places(payload):
     from .maps_provider import normalize
 
     try:
-        encoded = payload['raw_response_gzip_base64']
-        if not isinstance(encoded, str) or len(encoded) > MAPS_MESSAGE_BUDGET:
-            raise ValueError()
-        compressed = base64.b64decode(encoded, validate=True)
-        with gzip.GzipFile(fileobj=io.BytesIO(compressed)) as stream:
-            raw_bytes = stream.read(MAX_RAW_RESPONSE_BYTES + 1)
-        if len(raw_bytes) > MAX_RAW_RESPONSE_BYTES or hashlib.sha256(raw_bytes).hexdigest() != payload['source_response_hash']:
-            raise ValueError()
-        raw = json.loads(raw_bytes)
+        raw = _unpack_raw(payload['raw_response_gzip_base64'], payload['source_response_hash'])
         places = normalize(raw, payload['query_conditions'])
         if digest([_place_summary(place) for place in places]) != digest(payload['places']):
             raise ValueError()
@@ -112,8 +116,18 @@ def snapshot_places(payload):
     return places
 
 
-def snapshot_message(*, job_id, task_id, payload):
-    """One immutable query observation, including valid zero-result searches."""
+def snapshot_place(payload):
+    place = payload['place']
+    if 'source_fields_gzip_base64' not in payload:
+        return place
+    try:
+        raw = _unpack_raw(payload['source_fields_gzip_base64'], payload['source_fields_sha256'])
+    except (KeyError, TypeError, ValueError, OSError, EOFError, zlib.error):
+        raise ProductError('middle_snapshot_mismatch', '压缩地点原始字段校验失败', 502) from None
+    return dict(place, source_fields=raw)
+
+
+def _snapshot_identity(job_id, task_id, payload):
     from uuid import UUID
     job_id = str(UUID(str(job_id)))
     if (not isinstance(task_id, str) or not task_id.startswith('ctask_')
@@ -133,6 +147,12 @@ def snapshot_message(*, job_id, task_id, payload):
             raise ValueError()
     except (AttributeError, TypeError, ValueError):
         raise ProductError('invalid_parameter', '地图快照缺少有效采集完成时间') from None
+    return job_id, observed_at
+
+
+def snapshot_message(*, job_id, task_id, payload):
+    """Repack an in-flight query observation from the legacy collector."""
+    job_id, observed_at = _snapshot_identity(job_id, task_id, payload)
     key = 'maps-query:' + job_id
     message = dict(schema_version='whale.ingest.v1', dataset_id='google_maps_raw',
                 source=dict(source_platform='google_maps', source_name='searchflow.maps.query',
@@ -155,6 +175,52 @@ def snapshot_message(*, job_id, task_id, payload):
         if len(json.dumps([message]).encode()) > MAPS_MESSAGE_BUDGET:
             raise ProductError('maps_snapshot_too_large', '地图快照超过中台单文档大小限制', 502)
     return message
+
+
+def place_delivery(snapshot):
+    """Build one immutable query observation per stable Maps place identity."""
+    context = {key: value for key, value in snapshot.items()
+               if key not in ('places', 'raw_response', 'platform_metrics')}
+    query_key = 'maps-query:' + snapshot['job_id']
+    context.update(schema_version=PLACE_SNAPSHOT_SCHEMA, query_snapshot_key=query_key,
+                   counts={**snapshot['counts'], 'document_count': snapshot['place_count']})
+    observed_at = context['observed_at']
+    messages = []
+    for rank, place in enumerate(snapshot['places'], start=1):
+        place_id = 'maps-place:' + digest(place['data_id'])
+        observation_text = f"{place['name']}\nGoogle Maps observation at {observed_at}\nQuery snapshot {query_key}"
+        payload = dict(context, rank=rank, place=place, platform_metrics=dict(place_count=1))
+        message = dict(
+            schema_version='whale.ingest.v1', dataset_id='google_maps_raw',
+            source=dict(source_platform='google_maps', source_name='searchflow.maps.place',
+                        source_record_key=query_key + ':' + place_id,
+                        collection_task_id=context['collection_task_id'],
+                        payload_hash='sha256:' + digest(payload), received_at=observed_at),
+            metrics=dict(snapshot_at=observed_at, platform_metrics=dict(place_count=1)),
+            discovery=dict(collector='searchflow.maps', acquisition_type='live_query',
+                           discovered_at=observed_at),
+            content=dict(content_type='search_result', external_content_id=place_id,
+                         title=place['name'], source_url=place['google_maps_uri'],
+                         body_text=observation_text, body_format='plain',
+                         platform_payload=payload))
+        if len(json.dumps([message]).encode()) > MAPS_MESSAGE_BUDGET:
+            raw = _raw_json(place['source_fields'])
+            if len(raw) > MAX_RAW_RESPONSE_BYTES:
+                raise ProductError('maps_snapshot_too_large', '单个地图地点超过可还原大小限制', 502)
+            payload.update(place=_place_summary(place), source_fields_sha256=hashlib.sha256(raw).hexdigest(),
+                           source_fields_gzip_base64=base64.b64encode(gzip.compress(raw, mtime=0)).decode('ascii'))
+            message['source']['payload_hash'] = 'sha256:' + digest(payload)
+            if len(json.dumps([message]).encode()) > MAPS_MESSAGE_BUDGET:
+                raise ProductError('maps_snapshot_too_large', '单个地图地点超过中台载荷限制', 502)
+        messages.append(message)
+    return context, messages
+
+
+def bound_maps_parameters(parameters, state):
+    """Keep the platform limit for requests bound before per-place delivery."""
+    if parameters.get('max_places') is None and state.get('platform_max_items') == 1:
+        return dict(parameters, max_places=1)
+    return parameters
 
 
 def task_parameters(task, *, query_id, task_id, expected_parameters):
@@ -181,10 +247,8 @@ def task_parameters(task, *, query_id, task_id, expected_parameters):
     mode = 'nearby' if len(expected['conditions']) == 2 else 'text'
     translated=dict(mode=mode, query=expected['query'], region=expected['region'],
                            language=expected['language'], location={k:location[k] for k in ('lat','lng')},
-                           radius_m=location['radius_m'],
+                           radius_m=location['radius_m'], max_places=expected['max_items'],
                            included_type=expected['conditions'][1]['value'] if mode == 'nearby' else '')
-    if expected['max_items'] != 1 or expected_parameters.get('max_places') is not None:
-        translated['max_places'] = expected['max_items']
     return parameters(translated)
 
 
@@ -222,6 +286,5 @@ def query_snapshot(*, job_id, query_id, task_id, parameters, result, observed_at
                    provider=dict(name=result['provider'], version=result['provider_version'], mode=coverage['provider_mode'], depth=coverage['provider_depth']),
                    collection_coverage=deepcopy(coverage), ordering=result['ordering'], place_count=len(places), platform_metrics=dict(place_count=len(places)), places=deepcopy(places),
                    raw_response=deepcopy(raw), source_response_hash=result['response_hash'])
-    # Validate observation identity/count with the exact upload builder.
-    snapshot_message(job_id=job_id, task_id=task_id, payload=payload)
+    _snapshot_identity(job_id, task_id, payload)
     return payload

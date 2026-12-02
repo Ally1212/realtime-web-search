@@ -35,7 +35,7 @@ def response(p=None):
 
 
 def adapter(transport=None,**kwargs):
-    options=dict(credential=CREDENTIAL,enabled=True,retain_raw=True,billing_unit='fixture-search',clock=lambda:NOW,
+    options=dict(credential=CREDENTIAL,enabled=True,retain_raw=True,billing_unit='fixture-search',clock=lambda:NOW,call_cost_ceiling='0.15',
                  bill_for=lambda status,value:SourceBill('0.1','USD','fixture-search','fixture-ai-independent-invoice'),
                  transport=transport or (lambda params,deadline:http_result(response())))
     options.update(kwargs);return SerpAPIAIModeAdapter(**options)

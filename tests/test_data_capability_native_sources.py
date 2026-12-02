@@ -19,6 +19,7 @@ from realtime.data_capability_google_ads import GoogleAdsVolumeAdapter
 from realtime.data_capability_responses import ResponseStore
 from realtime.data_capability_checkpoint import DataErasureCheckpoint
 from realtime.data_capability_jobs import digest
+from realtime.search_budget import CAPABILITY_CHANNELS
 from realtime.data_capability_retention import write_checkpoint
 from realtime.product import ProductError
 from tests import test_data_capability_serpapi as trends
@@ -106,6 +107,7 @@ class NativeBindingContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):NativeSourceRoute(lambda c:None,'license','scope','USD',0)
         invalid=copy.copy(routes[2].adapter);invalid._bill_for=lambda status,payload:None
         with self.assertRaises(ValueError):NativeSourceRoute(invalid,'license','scope','USD',0)
+        with self.assertRaises(ValueError):NativeSourceRoute(trends.adapter(call_cost_ceiling=None),'license','scope','USD',0)
 
 
 @unittest.skipUnless(os.getenv('TEST_DATABASE_URL'),'requires isolated PostgreSQL')
@@ -151,6 +153,11 @@ class NativeBindingHTTPTests(unittest.TestCase):
                         self.assertEqual(row['idempotency_key'],idempotency)
                         self.assertEqual(row['admission']['admission_evidence_ref'],'approval:'+records[cap]['evidence_id'])
                         self.assertEqual(str(row['actual_cost']),'0.2' if cap=='aio_answer' else '0.1')
+                        charges=db.execute('SELECT channel,provider,actual_cost FROM sf_search_budget_calls WHERE owner_ref=%s',
+                                           (job['id'],)).fetchall()
+                        self.assertEqual(len(charges),2 if cap=='aio_answer' else 1)
+                        self.assertTrue(all(charge['channel']==CAPABILITY_CHANNELS[cap] and charge['provider']==route.provider
+                                            and str(charge['actual_cost'])=='0.1' for charge in charges))
                     count=len(sent);records[cap]['grant']['status']='revoked'
                     self.assertEqual(self.json('/v1/jobs/'+job['id']+'/data')[0],409)
                     self.assertEqual(self.request('/v1/jobs/'+job['id']+'/export?format=zip')[0],409)

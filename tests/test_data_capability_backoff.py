@@ -80,7 +80,7 @@ class BackoffHTTPTests(unittest.TestCase):
         self.assertEqual(self.json(j['status_url'],key=self.other['api_key'])[0],404)
 
     def test_attempt_cap_budget_cap_and_retry_after_window(self):
-        for label,policy,cost,delay,expected in [('attempts',RetryPolicy(3,1,2,30),'0.01',0,3),('budget',RetryPolicy(3,1,2,30),'0.3',0,1),('remaining',RetryPolicy(3,1,2,30),'0.14',0,2),('window',RetryPolicy(3,1,2,2),'0.01',10,1)]:
+        for label,policy,cost,delay,expected in [('attempts',RetryPolicy(3,1,2,30),'0.01',0,3),('remaining',RetryPolicy(3,1,2,30),'0.14',0,2),('window',RetryPolicy(3,1,2,2),'0.01',10,1)]:
             with self.subTest(label=label):
                 self.calls.clear();self.configure([ads.reply({'error':{}},503,**{'retry-after':str(delay)})]*3,[cost]*3,policy)
                 j=self.submit(idempotency=label);s=self.wait(j);self.assertEqual(s['status'],'failed');self.assertEqual(len(self.calls),expected);self.assertEqual(s['actual_cost'],str(amount(cost)*expected))
@@ -89,6 +89,27 @@ class BackoffHTTPTests(unittest.TestCase):
                 expected_delay=10 if label=='window' else 2 if label in ('attempts','remaining') else 1
                 self.assertGreaterEqual(r['next_at'],self.now+timedelta(seconds=expected_delay))
                 self.now+=timedelta(seconds=20)
+
+    def test_overbill_stops_retries_and_fuses_the_shared_budget(self):
+        self.configure([ads.reply({'error':{}},503)]*3,['0.3']*3,RetryPolicy(3,1,2,30))
+        job=self.submit();state=self.wait(job)
+        self.assertEqual((state['status'],state['actual_cost']),('failed','0.3'))
+        self.assertEqual(len(self.calls),1)
+        self.assertFalse(self.executor.search_budget.snapshot()['enabled'])
+        with self.data.connect() as db:
+            call=db.execute('SELECT actual_cost FROM sf_search_budget_calls WHERE owner_ref=%s',(job['id'],)).fetchone()
+            next_at=db.execute('SELECT next_at FROM sf_capability_executor_scopes WHERE scope=%s',(self.schema,)).fetchone()['next_at']
+        self.assertEqual(call['actual_cost'],amount('0.3'))
+        self.assertGreaterEqual(next_at,self.now+timedelta(seconds=1))
+
+    def test_global_budget_refusal_remains_distinct_from_provider_admission_failure(self):
+        self.executor.search_budget.configure(daily_limit='50',daily_fixed_cost='0',
+            approval_ref='fixture:shared-policy-disabled',enabled=False)
+        self.configure([ads.reply()],['0.1'])
+        job=self.submit();state=self.wait(job)
+        self.assertEqual((state['status'],state['actual_cost'],state['error_code']),
+                         ('failed','0','search_budget_disabled'))
+        self.assertEqual(self.calls,[])
 
     def test_unknown_later_bill_or_transport_quarantines_without_another_call(self):
         for mode in ['bill','transport']:

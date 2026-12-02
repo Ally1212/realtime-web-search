@@ -1,6 +1,7 @@
 """Translate the Consumer live-query contract into a bounded SERP task payload."""
 
 from .product import ProductError
+from .image_collection_config import image_max_items
 
 
 def image_conditions():
@@ -45,8 +46,10 @@ def live_payload(payload, *, source='google_web'):
     if not isinstance(live_id, str) or not live_id.startswith('lq_') or not live_id[3:].isalnum():
         raise ValueError('缺少有效中台实时查询编号')
     count = payload.get('max_items', 100 if source == 'google_web' else 10)
-    if source == 'google_images' and type(count) is int and count > 20:
-        raise ProductError('image_max_items_exceeded', 'Google Images 实时查询最多支持 20 张')
+    if source == 'google_images':
+        maximum = image_max_items()
+        if type(count) is int and count > maximum:
+            raise ProductError('image_max_items_exceeded', f'Google Images 实时查询最多支持 {maximum} 张')
     if type(count) is not int or not 1 <= count <= 100:
         raise ValueError('实时查询数量需要 1–100')
     return dict(query=payload.get('query'), region=payload.get('region') or 'US',

@@ -31,10 +31,19 @@ def _send(handler, payload, status, *, extra_headers=None):
     handler.wfile.write(raw)
 
 
-def handle(handler, method):
+def handle(handler, method, *, browser_account=None, site_account_id=None):
+    if browser_account is None and site_account_id is None:
+        from .google_serp_http import handle as serp_handle
+        if serp_handle(handler, method):
+            return True
     from .product_http import secure
     parsed = urlparse(handler.path)
-    path = parsed.path[len(PREFIX):]
+    if site_account_id is not None:
+        path = parsed.path[len('/api/site/research'):]
+    elif browser_account is not None:
+        path = parsed.path[len('/api/account/research'):]
+    else:
+        path = parsed.path[len(PREFIX):]
     generated = now()
     meta = dict(request_id=str(uuid4()), query_id=None, data_as_of=None, source_observed_at=None,
                 generated_at=utc_text(generated), quality="unknown",
@@ -47,9 +56,17 @@ def handle(handler, method):
             raise DomainError("not_covered", "Product service is disabled", 503)
         if not secure(handler):
             raise DomainError("not_authorized", "HTTPS is required for customer credentials", 403)
-        auth = handler.headers.get("Authorization", "")
-        store = ProductStore(handler.config.database_url)
-        account = store.authenticate(auth[7:] if auth.startswith("Bearer ") else "", rate_limit=False)
+        if site_account_id is not None:
+            account = {"id": site_account_id}
+            subject_ref = "site-research"
+        elif browser_account is None:
+            auth = handler.headers.get("Authorization", "")
+            store = ProductStore(handler.config.database_url)
+            account = store.authenticate(auth[7:] if auth.startswith("Bearer ") else "", rate_limit=False)
+            subject_ref = str(account["key_id"])
+        else:
+            account = browser_account
+            subject_ref = "browser:" + str(account["id"])
         if os.getenv("SEARCHFLOW_GOOGLE_DOMAIN_ENABLED") != "true":
             raise DomainError("not_covered", "Google domain service is not enabled", 503)
         values = parse_qs(parsed.query, keep_blank_values=True)
@@ -58,7 +75,7 @@ def handle(handler, method):
         params = {k: v[0] for k, v in values.items()}
         service = configure_google_service(
             GoogleDomainService(handler.config.database_url))
-        principal = service.registry.principal(str(account["id"]), subject_ref=str(account["key_id"]), now=generated)
+        principal = service.registry.principal(str(account["id"]), subject_ref=subject_ref, now=generated)
         meta["query_id"] = identity("api-query", dict(path=path, parameters=params,
                                     tenant_id=principal.tenant_id, rights_version=principal.rights_version))
         body = None

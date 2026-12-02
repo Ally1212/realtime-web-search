@@ -16,6 +16,7 @@ from uuid import uuid4
 from .data_capability_contract import CAPABILITIES, admit_request
 from .data_capability_jobs import SAFE_CODES, amount, digest, required_text
 from .product import ProductError
+from .search_budget import CAPABILITY_CHANNELS, ERROR_CODES as SEARCH_BUDGET_ERRORS, SearchBudget
 from psycopg.types.json import Jsonb
 
 SCHEMA = """
@@ -121,6 +122,7 @@ class CapabilityExecutor:
         self.admission_ready=admission_ready
         self.response_store = response_store
         self.service, self.grant_for, self.execute = service, grant_for, execute
+        self.search_budget = SearchBudget(service)
         self.capability, self.provider, self.scope = capability, provider, scope
         self.interval, self.lease, self.poll = interval_seconds, lease_seconds, poll_seconds
         self.policy = digest(dict(provider=provider, interval=interval_seconds, concurrency=1, lease=lease_seconds))
@@ -132,6 +134,7 @@ class CapabilityExecutor:
 
     def initialize(self):
         """Explicit executor tables only; base service must be initialized first."""
+        self.search_budget.initialize()
         with self.service.connect() as db:
             db.execute(SCHEMA)
             db.execute('INSERT INTO sf_capability_executor_scopes(scope,provider,policy_hash,next_at) '
@@ -369,7 +372,20 @@ class CapabilityExecutor:
             spent=sum((amount(p['actual_cost']) for p in dispatch['billing_parts']),amount('0'))
             if spent+ceiling>row['reserved']:
                 raise ProductError('source_call_budget_exceeded','下一次调用上界超过剩余授权',409)
-            attempts.append(dict(phase=phase,maximum_cost=str(ceiling),entered_at=now.isoformat()))
+            if row['currency'] != 'USD':
+                raise ProductError('search_currency_unverified','共享搜索预算仅接受已核验的USD来源费用，不自动折算币种',503)
+            for attempt in attempts:
+                linked = db.execute('''SELECT channel,provider,owner_ref,maximum_cost,actual_cost FROM sf_search_budget_calls
+                    WHERE id=%s''', (attempt.get('search_budget_call_id'),)).fetchone() if attempt.get('search_budget_call_id') else None
+                if (linked is None or linked['owner_ref'] != str(row['id']) or linked['provider'] != self.provider
+                        or linked['channel'] != CAPABILITY_CHANNELS[self.capability]
+                        or linked['maximum_cost'] != amount(attempt['maximum_cost'])
+                        or linked['actual_cost'] != paid[attempt['phase']]):
+                    raise ProductError('search_budget_legacy_unreconciled','旧收费调用缺少匹配的共享账本记录，不得继续',503)
+            budget_call_id = self.search_budget.enter(CAPABILITY_CHANNELS[self.capability], self.provider,
+                str(row['id']), maximum_cost=ceiling, connection=db)
+            attempts.append(dict(phase=phase,maximum_cost=str(ceiling),entered_at=now.isoformat(),
+                                 search_budget_call_id=budget_call_id))
             db.execute('UPDATE sf_capability_dispatches SET call_attempts=%s WHERE job_id=%s',(Jsonb(attempts),row['id']))
             db.execute('UPDATE sf_capability_executor_scopes SET next_at=GREATEST(next_at,%s) WHERE scope=%s',
                        (now+timedelta(seconds=self.interval),self.scope))
@@ -394,11 +410,21 @@ class CapabilityExecutor:
             dispatch=db.execute('SELECT * FROM sf_capability_dispatches WHERE job_id=%s FOR UPDATE',(row['id'],)).fetchone()
             if not dispatch or dispatch['state'] not in ('entered','quarantined'):
                 raise ProductError('stale_lease','费用执行已结束',409)
-            if not any(p['phase']==phase for p in dispatch['call_attempts']):
+            attempt = next((p for p in dispatch['call_attempts'] if p['phase']==phase), None)
+            if attempt is None:
                 raise ProductError('billing_conflict','费用必须对应已准入的来源调用',409)
             parts=dispatch['billing_parts'];prior=next((p for p in parts if p['phase']==phase),None)
             if prior is not None:
                 if prior!=part:raise ProductError('billing_conflict','同一调用费用不可覆盖',409)
+            if not attempt.get('search_budget_call_id'):
+                raise ProductError('search_budget_legacy_unreconciled','旧收费账单尚未关联共享账本，请先独立对账',503)
+            try:
+                self.search_budget.reconcile(attempt['search_budget_call_id'], actual_cost=part['actual_cost'],
+                                             billing_ref='capability-bill:' + digest(part), owner_ref=job['id'])
+            except ProductError as error:
+                if error.code != 'search_cost_ceiling_breached':
+                    raise
+            if prior is not None:
                 return str(sum((amount(p['actual_cost']) for p in parts),amount('0')))
             if len(parts)>=8:raise ProductError('billing_conflict','单任务费用检查点最多8次',409)
             parts.append(part);total=sum((amount(p['actual_cost']) for p in parts),amount('0'))
@@ -500,7 +526,7 @@ class CapabilityExecutor:
                 code = exc.code if exc.code in {
                     'raw_retention_not_admitted', 'response_retention_not_admitted',
                     'source_not_admitted', 'admission_changed', 'expired',
-                } else 'source_outcome_unresolved'
+                } | SEARCH_BUDGET_ERRORS else 'source_outcome_unresolved'
                 self._record(claim, error=code, cost=cost, quarantine=True)
             except Exception:
                 # Covers unknown transport outcome, invalid fact, revoked rights,

@@ -20,6 +20,7 @@ from .discovery import SearchDiscovery, SearchResult
 from .fetcher import detect_language, extract_text, is_public_url, normalize_url, relevant_to
 from .keyword_catalog import AI_ANCHORS
 from .proxy_pool import ProxyPool
+from .search_budget import SearchBudget
 
 
 SKIP_SUFFIXES = (
@@ -365,6 +366,7 @@ class FocusedSpider(scrapy.Spider):
             return
         discovery = SearchDiscovery(
             self.config.request_timeout,
+            search_budget=SearchBudget(self.store), search_budget_owner_ref=str(self.campaign_id),
             proxy_pool=ProxyPool(self.config),
             proxy_profile=self.proxy_profile,
             language=self.search_language,

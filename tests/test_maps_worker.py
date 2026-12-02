@@ -1,7 +1,9 @@
 """Maps leader ownership and idle availability are service invariants."""
 import os
+from concurrent.futures import ThreadPoolExecutor
+import threading
 import unittest
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 from realtime import maps_worker
 
 
@@ -42,3 +44,30 @@ class MapsWorkerTests(unittest.TestCase):
 
     def test_second_worker_cannot_register_or_claim(self):
         self.exercise(False)
+
+    def test_slow_binding_does_not_block_dispatcher_or_dispatch_same_job_twice(self):
+        base = MagicMock()
+        connection = base.connect.return_value.__enter__.return_value
+        connection.execute.return_value.fetchall.side_effect = [
+            [{'id': 'job', 'bound': False, 'retry_at': None}], [],
+            [{'id': 'job', 'bound': False, 'retry_at': None}], []]
+        connection.execute.return_value.fetchone.return_value = {'pending': False}
+        entered, release, tick_done = threading.Event(), threading.Event(), threading.Event()
+
+        def step(*args, **kwargs):
+            entered.set()
+            release.wait(3)
+
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            runner = maps_worker.ParallelMapsRunner(base, Mock(), Mock(), 2, executor)
+            runner.step = Mock(side_effect=step)
+            dispatch = threading.Thread(target=lambda: (runner.tick(), tick_done.set()))
+            dispatch.start()
+            try:
+                self.assertTrue(entered.wait(1))
+                self.assertTrue(tick_done.wait(.5), 'Binding blocked the leader heartbeat loop')
+                runner.tick()
+                runner.step.assert_called_once_with('job', prepare_only=True)
+            finally:
+                release.set()
+                dispatch.join(4)

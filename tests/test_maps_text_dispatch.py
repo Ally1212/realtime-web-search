@@ -110,34 +110,65 @@ class MapsLocationTests(unittest.TestCase):
         condition=dict(fact_type='location',name='search_area',op='within',value=dict(lat=47.6,lng=-122.3,radius_m=1200))
         parsed=maps_parameters(task(conditions=[condition],max_items=1))
         self.assertEqual(parsed['radius_m'],1200)
-        self.assertNotIn('max_places',parsed)
+        self.assertEqual(parsed['max_places'],1)
         parsed=maps_parameters(task(conditions=[condition],max_items=3))
         self.assertEqual(parsed['max_places'],3)
         with self.assertRaises(ProductError):maps_parameters(task(conditions=[dict(condition,name='ignored')]))
         for changes in [dict(max_items=True),dict(language='invalid'),dict(url='https://example.org'),dict(conditions={'x':1})]:
             with self.subTest(changes=changes),self.assertRaises(ProductError):maps_parameters(task(**changes))
 
-    def test_original_request_collects_two_places_with_resolution_provenance(self):
+    def test_seattle_query_completes_with_twenty_place_documents(self):
         import hashlib,json
         from realtime.maps_provider import normalize
         from realtime.middle_direct import DirectTasks
         from realtime.google_data import digest
         runtime=object.__new__(DirectTasks)
         runtime.platform='google_maps';runtime.save=Mock()
-        rows=[dict(title='Seattle cafe '+str(i),data_id='id:'+str(i),latitude=47.6038+i*.001,longitude=-122.3300,address='Seattle, WA') for i in range(4)]
+        runtime.deadline_lookup = None
+        runtime.stop = Mock()
+        runtime.collector = Mock(agent_id='collector')
+        rows=[dict(title='Seattle cafe '+str(i),data_id='id:'+str(i),latitude=47.6038+i*.001,longitude=-122.3300,address='Seattle, WA') for i in range(24)]
         def search(p):
             self.assertEqual(p['location'],{'lat':47.6038321,'lng':-122.3300620})
             return dict(raw_response=rows,places=normalize(rows,p),provider='gosom',provider_version='1.18.2',ordering='distance',response_hash=hashlib.sha256(json.dumps(rows,ensure_ascii=False,sort_keys=True).encode()).hexdigest())
         runtime.search=Mock(side_effect=search)
         resolution=dict(location={'lat':47.6038321,'lng':-122.3300620},provider='nominatim',display_name='Seattle, WA, US')
-        state={'task':task()}
+        state={'task':task(max_items=20)}
+        uploaded, completions = [], []
+
+        def post(path, payload):
+            if path == '/v1/ingest/receipts':
+                stored = {m['source']['source_record_key']: i for i, m in enumerate(uploaded)}
+                return {'receipts': [
+                    dict(q, status='accepted', document_id=f'doc_{stored[q["source_record_key"]]}',
+                         version_id=f'ver_{stored[q["source_record_key"]]}')
+                    if q['source_record_key'] in stored else dict(q, status='unknown')
+                    for q in payload]}
+            if path.endswith('/complete'):
+                completions.append(payload)
+            return {}
+
+        runtime.collector.post.side_effect = post
+        runtime.collector.upload_realtime.side_effect = uploaded.extend
         with patch('realtime.maps_location.resolve',return_value=resolution) as call:
-            messages=DirectTasks.collect(runtime,state)
+            runtime.advance(state)
+            self.assertFalse(completions)
+            runtime.advance(state)
         call.assert_called_once_with('Seattle',region='',language='en')
-        payload=messages[0]['content']['platform_payload']
-        self.assertEqual(payload['place_count'],2)
-        self.assertEqual(len(payload['raw_response']),4)
-        self.assertEqual(payload['original_request'],task()['payload'])
-        self.assertEqual(payload['location_resolution'],resolution)
-        self.assertEqual(messages[0]['source']['payload_hash'],'sha256:'+digest(payload))
-        self.assertEqual(state['resolved_parameters']['max_places'],2)
+        runtime.search.assert_called_once()
+        self.assertEqual(len(uploaded), 20)
+        self.assertEqual(len({m['content']['external_content_id'] for m in uploaded}), 20)
+        self.assertEqual(len({m['source']['source_record_key'] for m in uploaded}), 20)
+        self.assertEqual(completions[0]['result']['document_ids'], [f'doc_{i}' for i in range(20)])
+        self.assertEqual(completions[0]['collected_count'], 20)
+        for i, message in enumerate(uploaded):
+            payload = message['content']['platform_payload']
+            self.assertEqual(payload['rank'], i + 1)
+            self.assertEqual(payload['place']['source_fields'], rows[i])
+            self.assertEqual(payload['place_count'], 20)
+            self.assertEqual(payload['collection_coverage']['raw_occurrence_count'], 24)
+            self.assertEqual(payload['original_request'], state['task']['payload'])
+            self.assertEqual(payload['location_resolution'], resolution)
+            self.assertTrue(message['source']['source_record_key'].startswith(payload['query_snapshot_key']))
+            self.assertEqual(message['source']['payload_hash'], 'sha256:' + digest(payload))
+        self.assertEqual(state['resolved_parameters']['max_places'],20)

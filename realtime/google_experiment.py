@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 from bs4 import BeautifulSoup, SoupStrainer
 
 from .campaign_store import CampaignStore
+from .search_budget import SearchBudget
 from .config import Config
 from .discovery import GoogleBlocked, ProviderCooldownRegistry, SearchDiscovery, SearchResult
 from .experiment_store import ExperimentStore, digest
@@ -395,6 +396,7 @@ class Runner:
             limit = float(self.store.get('search_rps', 2)) if self.store.get('executor') == 'pipeline' else 2.0
             self.clients[language] = SearchDiscovery(
                 timeout=20, proxy_pool=self.pool, proxy_profile=self.store.get('proxy_profile', 'private'), language=language,
+                search_budget=SearchBudget(self.production), search_budget_owner_ref='google-experiment',
                 providers=tuple(self.store.get('google_providers', ['openserp'])),
                 openserp_url=self.config.openserp_url,
                 openserp_request_timeout_seconds=self.config.openserp_request_timeout_seconds,

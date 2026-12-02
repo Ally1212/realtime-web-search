@@ -13,6 +13,7 @@ from psycopg.conninfo import make_conninfo
 
 from realtime.campaign_store import CampaignStore
 from realtime.config import Config
+from realtime.google_api import GoogleDomainService
 from realtime.maps_provider import availability
 from realtime.product import ProductStore
 from realtime.product_http import handle
@@ -121,8 +122,8 @@ class PublicWorkspaceTests(unittest.TestCase):
         self.assertTrue(handle(request, method))
         return request
 
-    def login(self, subject, session=''):
-        start = self.call(PREFIX + 'google/start')
+    def login(self, subject, session='', *, research=False):
+        start = self.call(PREFIX + 'google/start' + ('?return=research' if research else ''))
         self.assertEqual(start.status, 303)
         endpoint = urlsplit(dict(start.response_headers)['Location'])
         query = parse_qs(endpoint.query)
@@ -137,12 +138,36 @@ class PublicWorkspaceTests(unittest.TestCase):
             callback = self.call(CALLBACK + '?code=fixture&state=' + query['state'][0],
                                  session=session, verifier=verifier)
         exchange.assert_called_once_with(CONFIG, 'fixture', verifier)
-        self.assertEqual(dict(callback.response_headers)['Location'], '/app')
+        self.assertEqual(dict(callback.response_headers)['Location'], '/app/research' if research else '/app')
         return callback.get_cookie(SESSION)
 
     def submit_map(self, session, idem):
         return self.call(PREFIX + 'maps/jobs', 'POST', session=session, idem=idem,
                          payload=b'{"query":"coffee","city":"Singapore","region":"SG"}')
+
+    def test_research_reuses_google_session_and_limits_each_browser_workspace(self):
+        with patch.dict(os.environ, {'SEARCHFLOW_GOOGLE_DOMAIN_ENABLED': 'true'}):
+            GoogleDomainService(self.config.database_url).initialize()
+            page = self.call('/app/research')
+            self.assertIn(b'id="grSignIn"', page.wfile.getvalue())
+            self.assertNotIn(b'grCustomerKey', page.wfile.getvalue())
+            capabilities = PREFIX + 'research/capabilities'
+            self.assertEqual(self.call(capabilities).status, 401)
+            alice = self.login('research-alice', research=True)
+            bob = self.login('research-bob')
+            first = self.call(capabilities, session=alice)
+            second = self.call(capabilities, session=bob)
+            self.assertEqual((first.status, second.status), (200, 200))
+            import json
+            left = json.loads(first.wfile.getvalue())
+            right = json.loads(second.wfile.getvalue())
+            self.assertNotEqual(left['meta']['query_id'], right['meta']['query_id'])
+            self.assertEqual(left['data']['sources'], [])
+            self.assertEqual(self.call('/v1/google/capabilities', session=alice).status, 401)
+            self.assertEqual(self.call(PREFIX + 'research/live-queries', 'POST',
+                                       session=alice, payload=b'{}').status, 404)
+            self.assertEqual(self.call(PREFIX + 'research/reports', 'POST', session=alice,
+                                       payload=b'{}', origin='https://elsewhere.test').status, 403)
 
     def test_google_identity_isolation_session_rotation_and_exports(self):
         self.assertEqual(self.call(PREFIX + 'usage').status, 401)

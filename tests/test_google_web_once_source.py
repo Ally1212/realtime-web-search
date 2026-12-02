@@ -21,6 +21,8 @@ class SingleSourceTests(unittest.TestCase):
 
     def setUp(self):
         self.setUpDatabase()
+        from tests.search_budget_fixture import configure_fixture_live_search_budget
+        configure_fixture_live_search_budget(self.base, ('openserp',))
         self.calls=[];self.mode='results';owner=self
         class Handler(BaseHTTPRequestHandler):
             def log_message(self,*args):pass

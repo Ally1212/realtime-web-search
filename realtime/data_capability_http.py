@@ -1,6 +1,6 @@
 """New-domain routes mounted after existing customer authentication.
 
-The existing external site-access gateway remains required. No credentials,
+External data routes use customer Bearer authentication. No credentials,
 providers, SQL schemas, or executors are automatically configured here.
 """
 from __future__ import annotations

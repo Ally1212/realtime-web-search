@@ -1,6 +1,7 @@
 """Synthetic SerpApi shapes, real HTTP/queue/bills/journal; no supplier calls."""
 import copy,json,os,time,unittest
-from datetime import timedelta
+from datetime import datetime,timedelta,timezone
+from decimal import Decimal
 from realtime.data_capability_backoff import RetryPolicy
 from realtime.data_capability_executor import CapabilityExecutor
 from realtime.data_capability_responses import ResponseStore
@@ -49,6 +50,11 @@ class NativeRetryFixture:
         while not self.executor.ready(str(self.account['account_id']),self.cap,'serpapi') and time.monotonic()<end:time.sleep(.01)
     def tearDown(self):self.assertTrue(self.executor.stop());http.CapabilityHTTPTests.tearDown(self)
     def submit(self,**kw):return http.CapabilityHTTPTests.submit(self,self.cap,**kw)
+    def spend_other_search(self,cost):
+        budget=self.executor.search_budget
+        budget.quote('google_web','openserp',maximum_cost=cost,approval_ref='fixture:prior-google-call',
+                     expires_at=datetime(2099,1,1,tzinfo=timezone.utc))
+        with budget.call('google_web','openserp','fixture:prior-google-owner'):pass
     def wait(self,j):
         end=time.monotonic()+5
         while time.monotonic()<end:
@@ -92,6 +98,17 @@ class TrendsRetryTests(NativeRetryFixture,unittest.TestCase):
     def test_unknown_retry_bill_keeps_prior_receipt_and_blocks_source(self):
         self.replies=[error(),error()];self.costs=['0.01',None];j=self.submit();s=self.wait(j);self.assertEqual(s['status'],'reconciliation_required');self.assertIsNone(s['actual_cost']);self.assertEqual(s['reservation_status'],'held');self.assertEqual(len(self.calls),2)
         p=self.json(j['status_url']+'/progress')[1];self.assertEqual(p['confirmed_call_cost'],'0.01');self.assertEqual(p['source_call_attempts'][-1]['bill_status'],'unconfirmed');self.assertFalse(self.executor.run_once())
+
+    def test_other_search_spend_blocks_a_native_retry_without_losing_the_first_bill(self):
+        self.spend_other_search('49.95');self.replies=[error()];self.costs=['0.01']
+        job=self.submit();state=self.wait(job)
+        self.assertEqual((state['status'],state['actual_cost']),('failed','0.01'))
+        self.assertEqual(len(self.calls),1)
+        self.assertEqual(self.json(job['status_url']+'/progress')[1]['confirmed_call_cost'],'0.01')
+        self.assertEqual(Decimal(self.executor.search_budget.snapshot()['call_liability']),Decimal('49.96'))
+        with self.data.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) AS total FROM sf_search_budget_calls WHERE owner_ref=%s',
+                                        (job['id'],)).fetchone()['total'],1)
     def test_count_and_remaining_budget_preserve_shared_cooldown(self):
         for mode in ['count','budget']:
             with self.subTest(mode=mode):
@@ -120,6 +137,18 @@ class AIModeRetryTests(TrendsRetryTests):
 @unittest.skipUnless(os.getenv('TEST_DATABASE_URL'),'requires isolated PostgreSQL')
 class AIORetryTests(NativeRetryFixture,unittest.TestCase):
     cap='aio_answer'
+    def test_other_search_spend_blocks_aio_expansion_and_preserves_the_inline_answer(self):
+        self.spend_other_search('49.95');self.replies=[aio.initial(inline=True)];self.costs=['0.01']
+        job=self.submit();state=self.wait(job)
+        self.assertEqual((state['status'],state['actual_cost']),('partial','0.01'))
+        self.assertEqual(len(self.calls),1)
+        self.assertEqual(self.calls[0]['params']['engine'],'google')
+        answer=self.json(job['data_url'])[1]['observation']['payload']['data']['answer']
+        self.assertTrue(answer['answer_text'])
+        self.assertEqual(answer['expansion']['state'],'failed')
+        self.assertEqual(answer['source_fields']['source_error_code'],'search_daily_budget_exceeded')
+        self.assertEqual(Decimal(self.executor.search_budget.snapshot()['call_liability']),Decimal('49.96'))
+
     def test_each_failed_leg_only_and_four_distinct_confirmed_phases(self):
         self.replies=[error(),aio.initial(inline=True),error(429),aio.expansion()];j=self.submit();s=self.wait(j);self.assertEqual(s['status'],'succeeded');self.assertEqual(s['actual_cost'],'0.04');raw,p=self.proof(j,4)
         self.assertEqual([x['phase'] for x in p['source_call_attempts']],['search','search_retry_2','expand','expand_retry_2'])

@@ -11,6 +11,25 @@ from realtime.serp_worker import make_discovery
 
 
 class DiscoveryTests(unittest.TestCase):
+    def test_realtime_proxy_selection_only_uses_fresh_country_verified_keys(self):
+        pool = Mock()
+        pool.available_count.return_value = 2
+        pool.choose.return_value = ('http://us-proxy:80', 'us-key')
+        pool.openserp_proxy_url.return_value = 'http://relay:19001'
+        discovery = SearchDiscovery(providers=('openserp',), proxy_pool=pool, proxy_profile='private',
+                                    proxy_reserver=lambda *args: (True, 0))
+        self.addCleanup(discovery.close)
+        discovery.transport.require_locale_evidence = True
+        with patch('realtime.google_serp_egress.verified_proxy_keys', return_value={'us-key'}) as verified:
+            self.assertEqual(discovery._select_proxy('openserp'), ('http://relay:19001', 'us-key'))
+        verified.assert_called_once_with(pool, 'private', 'US')
+        self.assertEqual(pool.choose.call_args.kwargs['eligible_keys'], {'us-key'})
+        pool.choose.reset_mock()
+        with patch('realtime.google_serp_egress.verified_proxy_keys', return_value=set()):
+            with self.assertRaisesRegex(GoogleBlocked, 'serp_locale_unverified'):
+                discovery._select_proxy('openserp')
+        pool.choose.assert_not_called()
+
     def test_known_local_proxy_wait_does_not_reserve_source_slots(self):
         pool = Mock()
         pool.next_available_seconds.return_value = 6
@@ -64,6 +83,27 @@ class DiscoveryTests(unittest.TestCase):
 
         d._attempt("openserp", "different query", 1)
         self.assertNotEqual(sticky[0], pool.choose.call_args_list[-1].kwargs["sticky_key"])
+
+    def test_openserp_query_pages_reserve_exit_on_every_page(self):
+        pool = Mock()
+        pool.available_count.return_value = 2
+        pool.choose.return_value = ("http://proxy.example:80", "proxy-key")
+        reserve = Mock(return_value=(True, 0))
+        d = SearchDiscovery(
+            providers=("openserp",), proxy_pool=pool, proxy_profile="private",
+            proxy_reserver=reserve,
+            source_slot_acquirer=Mock(return_value={"allowed": True, "wait": 0}),
+        )
+        d.transport.fetch = Mock(return_value=[SearchResult("https://example.org", "Result", ("openserp",))])
+
+        d._attempt("openserp", "same query", 1)
+        d._attempt("openserp", "same query", 2)
+
+        self.assertEqual(reserve.call_count, 2)
+        self.assertEqual([row['proxy_hash'] for row in d.attempts], [
+            d._proxy_hash('openserp', 'proxy-key'),
+            d._proxy_hash('openserp', 'proxy-key'),
+        ])
 
     def test_openserp_health_hash_is_separate_from_legacy_transport(self):
         key = '192.0.2.1:8080/http'

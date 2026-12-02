@@ -209,7 +209,10 @@ async function loadDeveloper(){
   }
 }
 // Maps is a request mode, never a separate screen.
-mapsDeveloperExample=()=>{};mapsWorkspaceNodes.splice(mapsWorkspaceNodes.indexOf($('mapsDeveloper')),1);$('mapsDeveloper')?.remove();
+mapsDeveloperExample=()=>{};
+const mapsDeveloperIndex=mapsWorkspaceNodes.indexOf($('mapsDeveloper'));
+if(mapsDeveloperIndex>=0)mapsWorkspaceNodes.splice(mapsDeveloperIndex,1);
+$('mapsDeveloper')?.remove();
 for(const d of [...$('apiView').children])if(d.tagName==='DETAILS'&&d.querySelector('summary')?.textContent==='开发者接口文档')d.remove();
 $('apiView').querySelector('.product-panel-head h2').textContent='快速使用';
 const previousShow=showView;

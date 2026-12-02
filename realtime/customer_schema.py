@@ -169,7 +169,7 @@ def extend_openapi(doc):
     for path, schema in [('/api/serp/tasks', task_body), ('/api/collector-settings', settings_body),
                          ('/api/product/admin/accounts', {'type': 'object', 'required': ['name'], 'properties': {
                              'name': {'type': 'string'}, 'monthly_limit': {'type': 'integer', 'minimum': 1, 'maximum': 100000},
-                             'concurrency': {'type': 'integer', 'minimum': 1, 'maximum': 10}}})]:
+                             'concurrency': {'type': 'integer', 'minimum': 1, 'maximum': 100}}})]:
         paths[path]['post']['requestBody'] = {'required': True, 'content': {'application/json': {'schema': schema}}}
         if path in ('/api/serp/tasks', '/api/product/admin/accounts'):
             paths[path]['post']['responses']['201'] = paths[path]['post']['responses'].pop('200')

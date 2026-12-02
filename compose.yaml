@@ -208,6 +208,17 @@ services:
         condition: service_healthy
     restart: unless-stopped
 
+  tranco-refresh:
+    profiles: ["middle"]
+    build: .
+    init: true
+    entrypoint: ["python", "-m", "realtime.google_serp_domains"]
+    command: ["--daily"]
+    volumes:
+      - ./state:/app/state
+      - ./realtime:/app/realtime:ro
+    restart: unless-stopped
+
   collector:
     profiles: ["middle"]
     build: .
@@ -326,6 +337,8 @@ services:
         condition: service_healthy
       valkey:
         condition: service_healthy
+      tranco-refresh:
+        condition: service_started
     restart: unless-stopped
 
 volumes:

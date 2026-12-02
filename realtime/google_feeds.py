@@ -17,6 +17,7 @@ from .discovery import SearchDiscovery, SearchResult
 from .google_data import news_time
 from .google_news_links import offline_target
 from .proxy_pool import ProxyPoolUnavailable, ProxyTransportFailed
+from .search_budget import ERROR_CODES as SEARCH_BUDGET_ERRORS
 from .serp_fields import SCHEMA_VERSION, public_serp_url, result_items, link_fields, field_status, public_fields
 
 
@@ -244,7 +245,10 @@ def collect(discovery, store, serp, campaign_id: str, source: str, query: str,
         except Exception as exc:
             classification = 'rate_limited' if status==429 else 'http_error' if status and status!=200 else 'parse_error' if status==200 else 'transport_error'
             error_code = type(exc).__name__
-            if isinstance(exc, ProxyPoolUnavailable):
+            if getattr(exc, 'code', None) in SEARCH_BUDGET_ERRORS:
+                error_code = exc.code
+                classification = 'error'
+            elif isinstance(exc, ProxyPoolUnavailable):
                 error_code = 'proxy_pool_unavailable'
             elif status in (None, 200) and isinstance(exc, (
                     ProxyTransportFailed, request_exceptions.ConnectionError, request_exceptions.Timeout,
@@ -274,7 +278,7 @@ def collect(discovery, store, serp, campaign_id: str, source: str, query: str,
                     recorder.saved(request_id=private_observation['request_id'],saved_request_id=str(request_id))
                 except Exception:
                     raise FeedCaptureError('private feed saved marker failed') from None
-        if error_code not in ('proxy_pool_unavailable', 'proxy_transport_failed'):
+        if error_code not in ('proxy_pool_unavailable', 'proxy_transport_failed') and error_code not in SEARCH_BUDGET_ERRORS:
             serp.cache_feed(key,request_id,ttl if error_code is None else 120)
         return rows(response,source), [] if error_code is None else [source+': '+error_code]
     finally:

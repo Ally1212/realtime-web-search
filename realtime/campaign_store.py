@@ -13,6 +13,7 @@ from uuid import uuid4
 import psycopg
 from psycopg_pool import ConnectionPool
 from psycopg.rows import dict_row
+from .search_budget import SCHEMA as SEARCH_BUDGET_SCHEMA
 
 
 CAMPAIGN_SOURCES = ("google_web", "google_news", "google_trends", "rss")
@@ -1185,7 +1186,7 @@ class CampaignStore:
 
     @staticmethod
     def _schema_marker() -> str:
-        return 'campaign_schema_v1_' + hashlib.sha256(SCHEMA.encode()).hexdigest()
+        return 'campaign_schema_v1_' + hashlib.sha256((SCHEMA + SEARCH_BUDGET_SCHEMA).encode()).hexdigest()
 
     @staticmethod
     def _schema_is_current(connection: psycopg.Connection, marker: str) -> bool:
@@ -1218,6 +1219,7 @@ class CampaignStore:
                 if reuse_existing and self._schema_is_current(connection, marker):
                     return
                 connection.execute(SCHEMA)
+                connection.execute(SEARCH_BUDGET_SCHEMA)
                 self._initialize_content_hash_history(connection)
                 # Delivered Whale payloads must not retain a second body copy.
                 connection.execute(
@@ -1268,6 +1270,9 @@ class CampaignStore:
         self, query: str, aliases: list[str], daily_target: int, proxy_profile: str,
         sources: list[str] | None = None,
     ) -> str:
+        if 'google_images' in (sources or []):
+            from .image_collection_config import require_image_collection
+            require_image_collection()
         campaign_id = str(uuid4())
         selected = [value for value in (sources or ["google_web"]) if value in CAMPAIGN_SOURCES]
         if not selected:
@@ -1287,13 +1292,20 @@ class CampaignStore:
         reactivate_existing: bool = False,
     ) -> str:
         """Create one local campaign for a claimed Whale task, exactly once."""
+        from .middle_collector import image_conditions
+        from .image_collection_config import require_image_collection
+        if (source_platform == 'google_images' or 'google_images' in (task_payload.get('sources') or [])
+                or task_payload.get('conditions') == image_conditions()):
+            require_image_collection()
         with self.connect() as connection:
             existing = connection.execute(
-                "SELECT campaign_id FROM whale_task_runs WHERE task_id=%s", (task_id,)
+                "SELECT r.campaign_id,c.sources FROM whale_task_runs r JOIN campaigns c ON c.id=r.campaign_id WHERE r.task_id=%s", (task_id,)
             ).fetchone()
             if existing:
                 campaign_id = str(existing["campaign_id"])
                 if reactivate_existing:
+                    if 'google_images' in existing['sources']:
+                        require_image_collection()
                     with connection.transaction():
                         connection.execute(
                             "UPDATE campaigns SET daily_target=%s,proxy_profile=%s,status='active',"
@@ -1460,6 +1472,11 @@ class CampaignStore:
         if status not in {"active", "paused", "stopped", "failed", "completed"}:
             raise ValueError("invalid campaign status")
         with self.connect() as connection:
+            if status == 'active':
+                campaign = connection.execute('SELECT sources FROM campaigns WHERE id=%s FOR UPDATE', (campaign_id,)).fetchone()
+                if campaign and 'google_images' in campaign['sources']:
+                    from .image_collection_config import require_image_collection
+                    require_image_collection()
             cursor = connection.execute(
                 "UPDATE campaigns SET status=%s,last_error=%s,updated_at=now() WHERE id=%s",
                 (status, error, campaign_id),

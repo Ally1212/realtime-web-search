@@ -1,0 +1,42 @@
+services:
+  tranco-refresh:
+    image: ${SEARCHFLOW_TRANCO_IMAGE:?Pin an existing production image ID}
+    pull_policy: never
+    init: true
+    entrypoint: ["python", "/opt/searchflow/google_serp_domains.py"]
+    command: ["--daily", "--output", "/snapshots/tranco-top100k.json"]
+    user: "65534:65534"
+    read_only: true
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 32
+    mem_limit: 256m
+    cpus: 0.25
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
+    volumes:
+      - ${SEARCHFLOW_TRANCO_RELEASE_DIR:?Pin the reviewed release directory}/google_serp_domains.py:/opt/searchflow/google_serp_domains.py:ro
+      - ${SEARCHFLOW_TRANCO_STATE_DIR:?Select the shared rank snapshot directory}:/snapshots
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - >-
+          import sys; sys.path.insert(0, '/opt/searchflow');
+          from google_serp_domains import load_snapshot, classify;
+          from datetime import datetime, timezone;
+          snapshot = load_snapshot('/snapshots/tranco-top100k.json');
+          status = classify('google.com', snapshot=snapshot, now=datetime.now(timezone.utc));
+          sys.exit(0 if status['tranco_status'] == 'available' else 1)
+      interval: 30s
+      timeout: 10s
+      start_period: 60s
+      retries: 3
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "2m"
+        max-file: "2"

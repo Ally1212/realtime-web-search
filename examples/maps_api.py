@@ -1,6 +1,6 @@
 """SearchFlow Maps client (Python 3.11+, standard library only).
 
-Set SEARCHFLOW_API_KEY and SEARCHFLOW_ACCESS_KEY, then:
+Set SEARCHFLOW_API_KEY, then:
   python examples/maps_api.py --query coffee --city Singapore
 Retry an uncertain submission with the SAME --idempotency-key.
 """
@@ -23,11 +23,11 @@ class APIError(RuntimeError):
 
 
 class MapsClient:
-    def __init__(self, api_key, access_key, base_url='https://searchflow.20-150-145-162.sslip.io'):
-        if not base_url.startswith('https://') or not api_key or not access_key:
-            raise ValueError('HTTPS base URL and both credentials are required')
+    def __init__(self, api_key, base_url='https://google.veilo.dev'):
+        if not base_url.startswith('https://') or not api_key:
+            raise ValueError('HTTPS base URL and a customer API key are required')
         self.base_url = base_url.rstrip('/')
-        self.headers = {'Authorization': 'Bearer '+api_key, 'X-SearchFlow-Access-Key': access_key}
+        self.headers = {'Authorization': 'Bearer '+api_key}
 
     def _request(self, path, *, payload=None, idem=None, binary=False):
         headers = {**self.headers, 'Accept': '*/*' if binary else 'application/json'}
@@ -94,8 +94,7 @@ def main():
     parser.add_argument('--output', default='maps-output')
     args = parser.parse_args()
     client = MapsClient(os.environ.get('SEARCHFLOW_API_KEY', ''),
-                        os.environ.get('SEARCHFLOW_ACCESS_KEY', ''),
-                        os.environ.get('SEARCHFLOW_BASE_URL', 'https://searchflow.20-150-145-162.sslip.io'))
+                        os.environ.get('SEARCHFLOW_BASE_URL', 'https://google.veilo.dev'))
     output = Path(args.output); output.mkdir(parents=True, exist_ok=True)
     if args.job_id:
         job_id = args.job_id

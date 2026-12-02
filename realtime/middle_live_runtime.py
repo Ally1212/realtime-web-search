@@ -12,8 +12,9 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from uuid import uuid4
 
@@ -23,6 +24,7 @@ from .product import ProductStore, ProductError, now
 from .middle_platform_client import SearchMiddlePlatformClient, SOURCE_PLATFORMS
 from .google_whale_readback import WhaleReadbackClient, ReadbackTarget
 from .google_data import digest
+from .google_serp_domains import annotate
 from .image_collection_config import DEFAULT_IMAGE_LIMIT, DEEP_IMAGE_LIMIT
 from .image_backoff import IMAGE_DELIVERY_RESERVE_SECONDS, ImageRateWait, check_image_backoff
 from .image_delivery import image_records, merge_image_records, image_upload_batch
@@ -34,12 +36,40 @@ from .serp_fields import public_fields, result_items, normalize_serp_url
 from .proxy_pool import ProxyPool
 from .live_collection import (
     COLLECTION_ERROR_CODES, RETRYABLE_COLLECTION_CODES, WEB_DELIVERY_RESERVE_SECONDS,
-    WEB_RECOVERY_ROUNDS, WebRateWait, blocked_web_pages, can_deliver_web_results, check_collection, collection_error,
-    needs_collection, recover_web_pages, retry_interval,
+    WEBSITE_WEB_DELIVERY_RESERVE_SECONDS, WEBSITE_WEB_MIN_LIVE_SECONDS, WEBSITE_WEB_READBACK_RESERVE_SECONDS,
+    WEB_RECOVERY_ROUNDS, WebRateWait, blocked_web_pages, can_deliver_web_results, check_collection, check_web_first_page, collection_error,
+    needs_collection, pending_web_pages, recover_web_pages, retry_interval,
     wait_for_web_capacity,
 )
 
 LOG = logging.getLogger(__name__)
+MAX_WEB_ADMISSIONS_PER_TICK = 4
+MAX_PARALLEL_INGEST_STEPS = 8
+REALTIME_COLLECTION_SECONDS = 50
+
+
+@contextmanager
+def web_queue_listener(connection, enabled):
+    if not enabled:
+        yield
+        return
+    connection.execute('LISTEN searchflow_web_jobs')
+    connection.commit()
+    try:
+        yield
+    finally:
+        if not connection.closed:
+            connection.execute('UNLISTEN searchflow_web_jobs')
+            connection.commit()
+
+
+def wait_for_web_queue(connection, timeout):
+    notifications = connection.notifies(timeout=timeout, stop_after=1)
+    try:
+        if next(notifications, None) is not None:
+            LOG.info('Web queue wakeup received')
+    finally:
+        notifications.close()
 
 
 def bind_live_observation(message, *, query_id, task_id, record, image_slice=None):
@@ -56,6 +86,8 @@ def bind_live_observation(message, *, query_id, task_id, record, image_slice=Non
         envelope['assets'] = copy.deepcopy(message['assets'])
     if image_slice is not None:
         envelope['image_slice'] = image_slice
+    if message['content'].get('body_text'):
+        envelope['search_snapshot_text'] = message['content']['body_text']
     # Keep source/canonical URLs, but do not reuse a previous query's document.
     identity = dict(query_id=query_id, task_id=task_id,
                     external_id=message['content']['external_content_id'])
@@ -78,8 +110,10 @@ def verified_record(reader, state, dataset, source_platform='google_search', *, 
 
     def pairs():
         if batch and len(targets) > 1:
-            for offset in range(0, len(targets), 25):
-                yield from reader.read_pairs(targets[offset:offset + 25])
+            source = state['messages'][0]['content']['platform_payload']['record'].get('source')
+            size = 100 if source == 'google_web' else 25
+            for offset in range(0, len(targets), size):
+                yield from reader.read_pairs(targets[offset:offset + size])
         else:
             for target in targets:
                 yield reader._read_pair(target)
@@ -394,7 +428,8 @@ class LiveRunner:
         self.source = source or {'google_search':'google_web', 'google_news':'google_news', 'google_trends':'google_trends'}.get(config.whale_source_platform)
         if self.source is None or SOURCE_PLATFORMS.get(self.source) != config.whale_source_platform:
             raise ValueError('Unsupported middle runner source')
-        self.collector = WhaleLinkClient(self.config, source='google_images' if config.whale_source_platform == 'google_search' else self.source)
+        self.collector = WhaleLinkClient(self.config, source=self.source,
+                                         search_snapshots=self.source == 'google_web')
         self.middle = SearchMiddlePlatformClient(self.collector.base_url, consumer_key,
                                                 source=self.source, dataset_id=config.whale_dataset_id)
         self.reader = WhaleReadbackClient(self.collector.base_url, consumer_key, min_interval_seconds=2)
@@ -405,9 +440,17 @@ class LiveRunner:
                 db.execute("UPDATE campaigns SET status='stopped' WHERE id=%s", (state['local_campaign_id'],))
                 db.execute('UPDATE whale_task_runs SET status=%s,updated_at=now() WHERE campaign_id=%s', (status,state['local_campaign_id']))
 
-    def save(self, job, state):
+    def save(self, job, state, *, collected_record=None):
         with self.store.base.connect() as db:
-            db.execute("UPDATE sf_jobs SET response=%s,status=CASE WHEN status='queued' THEN 'running' ELSE status END WHERE id=%s AND status IN('queued','running','cancelled')", (Jsonb(state), job['id']))
+            db.execute("""UPDATE sf_jobs SET response=%s,status=CASE WHEN status='queued' THEN 'running' ELSE status END
+                WHERE id=%s AND (status IN('queued','running') OR (status='cancelled' AND %s))""",
+                       (Jsonb(state), job['id'], bool(state.get('middle_query_id'))))
+            if collected_record is not None:
+                from .google_serp_query import publish_collected_result
+                publish_collected_result(self.store.base, job['id'], collected_record, db=db)
+                if state.get('realtime_prepared') and state.get('local_campaign_id'):
+                    db.execute("UPDATE campaigns SET status='paused' WHERE id=%s AND status='active'",
+                               (state['local_campaign_id'],))
 
     def heartbeat(self, job, state):
         current = self.store.job(job['account_id'], str(job['id']))
@@ -436,8 +479,25 @@ class LiveRunner:
         self.stop_campaign(state, 'failed')
         self.store.finish(job['id'], 'failed', state, code)
 
-    def collect(self, job, state):
-        spec = task_spec(state['task'], self.config, source=self.source)
+    def collect(self, job, state, *, precollect=False):
+        if self.source == 'google_images':
+            from .image_collection_config import require_image_collection
+            require_image_collection()
+        if precollect:
+            requested = job['parameters']['max_items']
+            spec = dict(max_items=requested, page_size=10, options=dict(
+                web_region=job['parameters']['region'], web_language=job['parameters']['language'],
+                customer_private=True))
+        else:
+            spec = task_spec(state['task'], self.config, source=self.source)
+        realtime_serp = self.source == 'google_web' and job.get('serp_run', False)
+        if realtime_serp:
+            from .google_serp_query import realtime_page_budget
+            page_budget = realtime_page_budget(self.store.base, job['id'])
+            if page_budget is None:
+                raise ProductError('serp_run_missing', '实时搜索任务绑定缺失', 503)
+            spec = dict(spec, google_pages=page_budget, max_pages=page_budget,
+                        options={**spec['options'], 'web_pages': page_budget, 'require_locale_evidence': True})
         with self.store.base.connect() as db:
             owned = db.execute('SELECT campaign_id,status FROM sf_jobs WHERE id=%s FOR UPDATE', (job['id'],)).fetchone()
             if owned['status'] not in ('queued','running'):
@@ -445,28 +505,37 @@ class LiveRunner:
             cid = str(owned['campaign_id']) if owned['campaign_id'] else str(uuid4())
             if not owned['campaign_id']:
                 db.execute("INSERT INTO campaigns(id,query,aliases,sources,daily_target,proxy_profile,status) VALUES(%s,%s,'[]',%s,10,%s,'active')", (cid,job['parameters']['query'],Jsonb([self.source]),self.config.default_proxy_profile))
-                db.execute("INSERT INTO whale_task_runs(task_id,campaign_id,dataset_id,source_platform,task_type,payload,status) VALUES(%s,%s,%s,%s,'live_query',%s,'running')", (state['platform_task_ids'][0],cid,self.config.whale_dataset_id,self.config.whale_source_platform,Jsonb(state['task']['payload'])))
                 db.execute('INSERT INTO serp_task_options(campaign_id,options) VALUES(%s,%s)', (cid,Jsonb(spec['options'])))
                 db.execute('UPDATE sf_jobs SET campaign_id=%s WHERE id=%s', (cid,job['id']))
+                if not precollect:
+                    self.bind_campaign_task(db, cid, state)
             db.execute("UPDATE campaigns SET status='active' WHERE id=%s", (cid,))
         # No legacy whale_serp_jobs/outbox entry: the old runner cannot heartbeat,
         # complete or change registration for these independently owned tasks.
         state['local_campaign_id'] = cid
-        state['stage'] = 'collecting'
-        local = dict(campaign_id=cid, specification=spec)
+        state['stage'] = 'collecting_realtime' if precollect else 'collecting'
         self.save(job,state)
         def saved():
-            with self.links.connect() as db:
-                return db.execute("SELECT r.* FROM serp_campaign_requests cr JOIN serp_requests r USING(request_id) WHERE cr.campaign_id=%s ORDER BY page, completed_at, request_id", (local['campaign_id'],)).fetchall()
+            return self.campaign_rows(cid)
         rows = saved()
         collection_errors = ()
-        reserve = {'google_web': WEB_DELIVERY_RESERVE_SECONDS, 'google_images': IMAGE_DELIVERY_RESERVE_SECONDS}
+        if self.source == 'google_web':
+            check_web_first_page(rows, collection_errors)
+        prioritize_coverage = self.source == 'google_web' and bool(job.get('queue_expires_at')) and not realtime_serp
+        reserve = {'google_web': (WEBSITE_WEB_DELIVERY_RESERVE_SECONDS if prioritize_coverage
+                                 else WEB_DELIVERY_RESERVE_SECONDS),
+                   'google_images': IMAGE_DELIVERY_RESERVE_SECONDS}
         stop_at = job['deadline_at'].timestamp() - reserve.get(self.source, 0)
+        if precollect:
+            stop_at = min(stop_at, (job['enqueued_at'] + timedelta(seconds=REALTIME_COLLECTION_SECONDS)).timestamp())
         if self.source == 'google_images':
             check_image_backoff(rows, deadline=stop_at, requested=spec['max_items'], now=time.time())
         initial_pass = needs_collection(self.source, rows, spec['google_pages'])
         if time.time() < stop_at and (initial_pass or self.source == 'google_web'):
             pages = {r['page'] for r in rows if r['classification'] in ('results', 'empty')} | blocked_web_pages(rows)
+            if prioritize_coverage and initial_pass:
+                # Finish the first pass before spending time retrying a page.
+                pages.update(r['page'] for r in rows)
             stopped = threading.Event(); errors = []
             def pulse():
                 while not stopped.wait(10):
@@ -474,12 +543,17 @@ class LiveRunner:
                     except Exception as exc:
                         errors.append(exc)
                         with self.links.connect() as db:
-                            db.execute("UPDATE campaigns SET status='paused' WHERE id=%s", (local['campaign_id'],))
+                            db.execute("UPDATE campaigns SET status='paused' WHERE id=%s", (cid,))
                         return
-            thread = threading.Thread(target=pulse, daemon=True); thread.start()
+            thread = None
+            if not precollect:
+                thread = threading.Thread(target=pulse, daemon=True)
+                thread.start()
             collection_config = replace(self.config, google_web_max_pages=spec['google_pages'],
                                         google_web_pages_per_batch=spec['google_pages'],
                                         content_fetch_enabled=False)
+            if realtime_serp:
+                collection_config = replace(collection_config, serp_features_enabled=True)
             resume = {'skip_web_pages': pages} if self.source == 'google_web' and pages else {}
             if getattr(self, 'proxy_pool', None) is not None:
                 resume['proxy_pool'] = self.proxy_pool
@@ -492,7 +566,7 @@ class LiveRunner:
                         self.save(job, state)
                 resume['on_proxy_switch'] = show_proxy_switch
             def run(**overrides):
-                return run_serp_campaign(str(local['campaign_id']), collection_config,
+                return run_serp_campaign(cid, collection_config,
                                          should_continue=lambda: time.time() < stop_at and not errors,
                                          **(resume | overrides))
             try:
@@ -505,24 +579,41 @@ class LiveRunner:
                     rows, collection_errors = recover_web_pages(
                         rows, collection_errors, spec=spec, state=state, save=lambda: self.save(job, state),
                         run=run, read=saved, can_start=lambda: time.time()+5 < stop_at and not errors,
-                        remaining=lambda: stop_at-time.time())
-            finally: stopped.set(); thread.join()
+                        remaining=lambda: stop_at-time.time(), prioritize_coverage=prioritize_coverage,
+                        refresh_successful=not realtime_serp)
+            finally:
+                stopped.set()
+                if thread is not None:
+                    thread.join()
             if errors: raise errors[0]
         cutoff = time.time() >= stop_at
         if cutoff and not collection_errors:
             collection_errors = (state.get('collection_retry_code') or 'search_deadline_exceeded',)
         candidates = [r for r in rows if r['classification'] in ('results', 'empty')]
-        selections = selected_pages(candidates, self.source, state['task']['payload']['max_items'])
+        selections = selected_pages(candidates, self.source, spec['max_items'])
         count = sum(len(items) for _, items, _ in selections)
         if self.source == 'google_web':
+            check_web_first_page(rows, collection_errors, before_delivery=True)
             wait_for_web_capacity(collection_errors, state=state, count=count, requested=spec['max_items'],
-                                  remaining=stop_at-time.time())
+                                  remaining=stop_at-time.time(),
+                                  coverage_pending=prioritize_coverage and bool(pending_web_pages(rows, spec['google_pages'])))
         deliver_saved = self.source == 'google_web' and can_deliver_web_results(
             rows, count, spec['max_items'], collection_finished=cutoff or bool(state.get('web_recovery_stop_reason')))
         check_collection(self.source, rows, collection_errors, spec['google_pages'], deliver_saved=deliver_saved)
         if not selections:
             raise ProductError('middle_empty_results', '本次搜索没有可入库链接', 409)
         record = combined_observation(selections)
+        if self.source == 'google_web':
+            annotate(record)
+        if realtime_serp:
+            from .google_serp_locale import validate_locale
+            from .discovery import GoogleBlocked
+            try:
+                record['locale_observations'] = [
+                    validate_locale(row['response'].get('upstream_response'), job['parameters']['region'],
+                                    job['parameters']['language'], page=row['page']) for row, _, _ in selections]
+            except GoogleBlocked as error:
+                raise ProductError(error.reason, '搜索地区证据不完整或不匹配', 503) from None
         coverage = collection_coverage(rows, spec['max_items'], spec['google_pages'], count,
                                        deadline_exceeded=cutoff)
         record['collection_coverage'] = coverage
@@ -541,6 +632,147 @@ class LiveRunner:
             coverage['scope_complete'] = not state['image_partial']
             if state['image_partial'] and coverage['stop_reason'] == 'page_budget_exhausted':
                 coverage['stop_reason'] = 'image_scan_ended'
+        if precollect:
+            state.update(stage='realtime_prepared', realtime_prepared=True)
+            self.save(job, state, collected_record=record)
+            return
+        self.stage_messages(job, state, selections, record, deep_images=deep_images,
+                            publish=realtime_serp)
+        with self.links.connect() as db:
+            db.execute("UPDATE campaigns SET status='paused' WHERE id=%s AND status='active'", (cid,))
+
+    def campaign_rows(self, campaign_id):
+        with self.links.connect() as db:
+            return db.execute("""SELECT r.* FROM serp_campaign_requests cr JOIN serp_requests r USING(request_id)
+                WHERE cr.campaign_id=%s ORDER BY page,completed_at,request_id""", (campaign_id,)).fetchall()
+
+    def bind_campaign_task(self, db, campaign_id, state):
+        db.execute("""INSERT INTO whale_task_runs(task_id,campaign_id,dataset_id,source_platform,task_type,payload,status)
+            VALUES(%s,%s,%s,%s,'live_query',%s,'running') ON CONFLICT(task_id) DO NOTHING""",
+                   (state['platform_task_ids'][0], campaign_id, self.config.whale_dataset_id,
+                    self.config.whale_source_platform, Jsonb(state['task']['payload'])))
+        binding = db.execute('SELECT campaign_id FROM whale_task_runs WHERE task_id=%s',
+                             (state['platform_task_ids'][0],)).fetchone()
+        if not binding or str(binding['campaign_id']) != campaign_id:
+            raise ProductError('middle_ingest_rejected', '中台任务绑定到另一个采集任务', 503)
+
+    def stage_realtime_messages(self, job, state):
+        campaign_id = state['local_campaign_id']
+        spec = task_spec(state['task'], self.config, source='google_web')
+        if (spec['max_items'] != job['parameters']['max_items']
+                or any(state['task']['payload'].get(field) != job['parameters'][field]
+                       for field in ('query', 'region', 'language'))):
+            raise ProductError('middle_ingest_rejected', '中台任务和实时查询范围不一致', 503)
+        with self.store.base.connect() as db:
+            snapshot = db.execute("""SELECT r.result FROM sf_google_realtime_serp_runs r
+                JOIN sf_jobs j ON j.id=r.job_id AND j.account_id=r.account_id
+                WHERE j.id=%s AND j.campaign_id=%s AND j.status='running' FOR UPDATE OF j""",
+                                  (job['id'], campaign_id)).fetchone()
+            if not snapshot or not snapshot['result']:
+                raise ProductError('middle_ingest_rejected', '找不到已收集的实时结果', 503)
+            self.bind_campaign_task(db, campaign_id, state)
+        record = snapshot['result']
+        with self.store.base.connect() as db:
+            modules = db.execute('SELECT autocomplete FROM sf_google_realtime_serp_runs WHERE job_id=%s', (job['id'],)).fetchone()['autocomplete']
+        record['autocomplete_collection'] = modules
+        observed = {(item['request_id'], item['source_record_hash']) for item in record['occurrences']}
+        selections = []
+        for row in self.campaign_rows(campaign_id):
+            items = [item for item in result_items(row['response'])
+                     if (str(row['request_id']), digest(public_fields(item))) in observed]
+            if items:
+                selections.append((row, items, row))
+        if sum(len(items) for _, items, _ in selections) != len(observed) or len(observed) != len(record['occurrences']):
+            raise ProductError('middle_ingest_rejected', '实时结果和原始搜索记录不一致', 503)
+        self.stage_messages(job, state, selections, record)
+
+    def precollect_realtime(self, job):
+        from .google_autocomplete import collect_for_run
+        with self.store.base.connect() as db:
+            prepared = db.execute('SELECT result IS NOT NULL prepared FROM sf_google_realtime_serp_runs WHERE job_id=%s',
+                                  (job['id'],)).fetchone()
+        if prepared and prepared['prepared']:
+            collect_for_run(self.store.base, job['id'], self.config, getattr(self, 'proxy_pool', None))
+            return
+        if (job['queue_expires_at'] or job['deadline_at']) <= now() and not job['enqueued_at']:
+            self.store.finish(job['id'], 'failed', {'credit_reservation': 'not_requested'}, 'search_queue_expired')
+            return
+        with self.store.base.connect() as db:
+            started = db.execute("""UPDATE sf_jobs SET
+                deadline_at=CASE WHEN enqueued_at IS NULL THEN statement_timestamp()+(deadline_at-created_at)
+                                 ELSE deadline_at END,
+                enqueued_at=coalesce(enqueued_at,statement_timestamp())
+                WHERE id=%s AND status IN('queued','running') AND NOT coalesce(response ? 'middle_query_id',false)
+                AND NOT coalesce(response ? 'realtime_prepared',false)
+                RETURNING *""", (job['id'],)).fetchone()
+        if not started:
+            return
+        job = dict(started, serp_run=True)
+        state = job['response'] or {}
+        try:
+            self.collect(job, state, precollect=True)
+            collect_for_run(self.store.base, job['id'], self.config, getattr(self, 'proxy_pool', None))
+        except ProductError as error:
+            remaining = (job['enqueued_at'] + timedelta(seconds=REALTIME_COLLECTION_SECONDS) - now()).total_seconds()
+            if error.code in RETRYABLE_COLLECTION_CODES and remaining > 4:
+                retry = min(getattr(error, 'retry_at', time.time() + retry_interval(error.code)),
+                            time.time() + remaining)
+                state.update(realtime_retry_at=retry, collection_retry_code=error.code)
+                self.save(job, state)
+            else:
+                state['credit_reservation'] = 'not_requested'
+                self.store.finish(job['id'], 'failed', state, error.code)
+
+    def run_realtime_precollection(self, stop):
+        from .google_autocomplete import recover_interrupted
+        recover_interrupted(self.store.base)
+        active = {}
+        retry_at = {}
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix='realtime-serp-search') as pool:
+            while not stop.is_set():
+                try:
+                    clock = time.monotonic()
+                    retry_at = {jid: until for jid, until in retry_at.items() if until > clock}
+                    for job_id, future in list(active.items()):
+                        if future.done():
+                            del active[job_id]
+                            try:
+                                future.result()
+                            except Exception as error:
+                                LOG.warning('realtime search %s: %s', job_id, type(error).__name__)
+                                retry_at[job_id] = clock + 3
+                    if len(active) < 2:
+                        with self.store.base.connect() as db:
+                            waiting = db.execute("""SELECT j.id,j.enqueued_at,j.queue_expires_at,j.deadline_at
+                                FROM sf_google_realtime_serp_runs r JOIN sf_jobs j
+                                  ON j.id=r.job_id AND j.account_id=r.account_id
+                                WHERE j.status IN('queued','running') AND (r.result IS NULL OR r.autocomplete->>'status'='pending')
+                                  AND NOT coalesce(j.response ? 'middle_query_id',false)
+                                  AND coalesce((j.response->>'realtime_retry_at')::double precision,0)
+                                    <= extract(epoch FROM clock_timestamp())
+                                  AND NOT (j.id=ANY(%s::uuid[]))
+                                ORDER BY j.created_at,j.id LIMIT %s""",
+                                (list(active) + list(retry_at), 2-len(active))).fetchall()
+                        for job in waiting:
+                            active[job['id']] = pool.submit(self.precollect_realtime, job)
+                except Exception as error:
+                    LOG.warning('realtime search queue: %s', type(error).__name__)
+                    stop.wait(3)
+                stop.wait(0.1 if active else 0.25)
+
+    @contextmanager
+    def realtime_precollection(self):
+        stop = threading.Event()
+        thread = threading.Thread(target=self.run_realtime_precollection, args=(stop,),
+                                  name='realtime-serp-queue', daemon=True)
+        thread.start()
+        try:
+            yield
+        finally:
+            stop.set()
+            thread.join()
+
+    def stage_messages(self, job, state, selections, record, *, deep_images=False, publish=False):
         records = image_records(record) if deep_images else None
         web_occurrences = ({(o['request_id'], o['source_record_hash']): o for o in record['occurrences']}
                            if self.source == 'google_web' else {})
@@ -548,7 +780,8 @@ class LiveRunner:
         sliced = 0
         for row, selected, raw in selections:
             for item in selected:
-                _, message = link_message(row, item, self.config, state['platform_task_ids'][0])
+                _, message = link_message(row, item, self.config, state['platform_task_ids'][0],
+                                          search_snapshot=self.source == 'google_web')
                 image_slice = None
                 if records is not None:
                     part, image_slice = next(records)
@@ -584,9 +817,10 @@ class LiveRunner:
         state.pop('collection_retry_at', None)
         state.pop('collection_retry_code', None)
         # Persist event keys/payload BEFORE submitting. Restart reuses these.
-        self.save(job, state)
-        with self.links.connect() as db:
-            db.execute("UPDATE campaigns SET status='paused' WHERE id=%s", (local['campaign_id'],))
+        if publish:
+            self.save(job, state, collected_record=record)
+        else:
+            self.save(job, state)
 
     def upload(self, state):
         # No global uploads flag and no unrelated outbox: only this owned batch.
@@ -615,18 +849,69 @@ class LiveRunner:
         if not isinstance(response, list) or len(response) != len(chunk):
             raise ValueError('Bulk response length differs')
 
-    def advance(self, job, *, admission_only=False, defer_readback=False):
+    def advance(self, job, *, admission_only=False, defer_readback=False, prepare_only=False, owned_only=False):
         state = job['response'] or {}
+        if job.get('serp_run') and state.get('realtime_prepared') and not state.get('middle_query_id'):
+            with self.store.base.connect() as db:
+                db.execute("""UPDATE sf_google_realtime_serp_runs SET
+                    autocomplete='{"status":"failed","error_code":"autocomplete_transport_unknown"}'::jsonb
+                    WHERE job_id=%s AND autocomplete->>'status'='running'
+                    AND (autocomplete->>'started_at')::timestamptz<clock_timestamp()-interval '30 seconds'""", (job['id'],))
+                module = db.execute('SELECT autocomplete FROM sf_google_realtime_serp_runs WHERE job_id=%s', (job['id'],)).fetchone()
+            if module and module['autocomplete']['status'] in ('pending', 'running') and job['deadline_at'] > now():
+                return
+        from .image_collection_config import image_collection_enabled
+        if self.source == 'google_images' and not image_collection_enabled() and job['status'] in ('queued', 'running'):
+            from .image_collection_config import IMAGE_RETIRED_CODE
+            if state.get('middle_query_id'):
+                cancelled = self.middle.cancel(state['middle_query_id'])
+                if cancelled.get('platform_status') not in ('canceled', 'failed', 'succeeded', 'partial'):
+                    raise ProductError('middle_cancellation_pending', '图片任务退役，等待中台确认终态', 503)
+                state['retirement_middle_status'] = cancelled['platform_status']
+            else:
+                state['credit_reservation'] = 'not_requested'
+            self.stop_campaign(state, 'failed')
+            state['stage'] = IMAGE_RETIRED_CODE
+            self.store.finish(job['id'], 'failed', state, IMAGE_RETIRED_CODE)
+            return
         if not state.get('middle_query_id'):
-            if job['status'] == 'cancelled': return
+            if job['status'] == 'cancelled' or (job.get('serp_run') and not state.get('realtime_prepared')):
+                return
+            if job.get('queue_expires_at') and not job.get('enqueued_at'):
+                minimum_window = (WEBSITE_WEB_MIN_LIVE_SECONDS + WEBSITE_WEB_READBACK_RESERVE_SECONDS
+                                  if job['parameters'].get('source') == 'google_web' else 0)
+                with self.store.base.connect() as db:
+                    started = db.execute("""UPDATE sf_jobs SET enqueued_at=statement_timestamp(),
+                        deadline_at=statement_timestamp()+greatest(deadline_at-created_at,%s*interval '1 second')
+                        WHERE id=%s AND status='queued' AND enqueued_at IS NULL
+                            AND queue_expires_at>clock_timestamp()
+                        RETURNING enqueued_at,deadline_at""", (minimum_window,job['id'])).fetchone()
+                if not started:
+                    if job['queue_expires_at'] <= now():
+                        self.store.finish(job['id'], 'failed', error='search_queue_expired')
+                    return
+                job = job | started
             if job['deadline_at'] < now():
                 self.store.finish(job['id'], 'failed', error='middle_submission_deadline_exceeded'); return
-            self.collector.register()
-            p = {k:v for k,v in job['parameters'].items() if k in ('query','source','region','language','trends_mode','trends_time_range','max_items')}
-            state = self.middle.create(str(job['account_id']), p, job['idempotency_key'])
-            self.save(job, state)
-            if admission_only:
+            proxy_admission = (self.source == 'google_web' and not state.get('realtime_prepared')
+                               and getattr(self, 'proxy_pool', None) is not None)
+            if (proxy_admission and not state.get('middle_submission_started')
+                    and not self.proxy_pool.cache.stats(self.config.default_proxy_profile)['usable']):
+                state.update(credit_reservation='not_requested', stage='proxy_pool_unavailable')
+                self.store.finish(job['id'], 'failed', state, 'proxy_pool_unavailable')
                 return
+            if not prepare_only:
+                self.collector.register()
+            p = {k:v for k,v in job['parameters'].items() if k in ('query','source','region','language','trends_mode','trends_time_range','max_items')}
+            website_web = p.get('source') == 'google_web' and job.get('queue_expires_at')
+            if proxy_admission and not state.get('middle_submission_started'):
+                state['middle_submission_started'] = True
+                self.save(job, state)
+            state.update(self.middle.create(str(job['account_id']), p, job['idempotency_key'],
+                                            **({'website_web': True} if website_web else {})))
+            self.save(job, state)
+        if admission_only:
+            return
         if job['status'] == 'cancelled' or job['deadline_at'] < now():
             code = state.get('collection_failure_code') or state.get('collection_retry_code')
             if job['status'] != 'cancelled' and code and state.get('task'):
@@ -640,8 +925,23 @@ class LiveRunner:
                 with self.store.base.connect() as db:
                     db.execute("UPDATE sf_jobs SET response=response||%s WHERE id=%s", (Jsonb(dict(stage='cancelled_synced')), job['id']))
             return
-        self.collector.heartbeat(1)
-        status = self.middle.status(state['middle_query_id'])
+        if not (prepare_only or owned_only):
+            self.collector.heartbeat(1)
+        # A validated create receipt supplies the task identity and deadline.
+        # The task heartbeat remains authoritative for the right to collect.
+        fast_path = (prepare_only or owned_only) and self.source == 'google_web'
+        claim_waiting = state.get('middle_claim_waiting')
+        if fast_path and claim_waiting and time.time() < state.get('middle_status_check_at', 0):
+            return
+        if (fast_path and state.get('platform_status') in ('pending', 'collecting')
+                and not state.get('receipts') and not claim_waiting):
+            status = state
+        else:
+            status = self.middle.status(state['middle_query_id'])
+            if fast_path:
+                state.pop('middle_claim_waiting', None)
+                state.pop('middle_status_check_at', None)
+                state.update({k: status[k] for k in ('platform_status', 'deadline_at') if k in status})
         if status['platform_status'] in ('failed','canceled'):
             self.stop_campaign(state, 'failed' if status['platform_status']=='failed' else 'canceled')
             code = (state.get('collection_failure_code') or state.get('collection_retry_code')
@@ -659,11 +959,20 @@ class LiveRunner:
             job = dict(job, deadline_at=deadline)
         if status['platform_status'] not in ('succeeded','partial'):
             if not state.get('task'):
-                self.collector.register()
+                if owned_only:
+                    return
+                if not prepare_only:
+                    self.collector.register()
                 claimed = self.collector.post('/v1/collection/tasks/claim', dict(agent_id=self.collector.agent_id,
                     supported_task_types=['live_query'], supported_platforms=[self.config.whale_source_platform],
-                    declared_capabilities=collector_capabilities(self.collector.source), limit=1)).get('tasks') or []
-                if not claimed: return
+                    declared_capabilities=[*collector_capabilities(self.collector.source),
+                                           *(['body'] if self.source == 'google_web' else [])], limit=1)).get('tasks') or []
+                if not claimed:
+                    if fast_path and not state.get('middle_claim_waiting'):
+                        state['middle_claim_waiting'] = True
+                        state['middle_status_check_at'] = time.time() + 15
+                        self.save(job, state)
+                    return
                 task = claimed[0]
                 if (task['id'] != state['platform_task_ids'][0]
                         or task['payload']['live_query_id'] != state['middle_query_id']):
@@ -676,14 +985,21 @@ class LiveRunner:
                         self.direct.accept(task)
                         return
                     target_state = copy.deepcopy(target['response'])
+                    if target_state.get('task'):
+                        return  # Its worker already owns the persisted binding.
                     target_state['task'] = {k:task[k] for k in ('id','task_type','dataset_id','source_platform','payload','required_capabilities') if k in task}
                     self.save(target, target_state)
                     return
                 state['task'] = {k:task[k] for k in ('id','task_type','dataset_id','source_platform','payload','required_capabilities') if k in task}; self.save(job,state)
+            if prepare_only:
+                return
             try: self.heartbeat(job, state)
             except RuntimeError as exc:
                 if getattr(exc,'status_code',None)==409:
-                    state.pop('task',None);self.save(job,state)
+                    state.pop('task',None)
+                    if fast_path:
+                        state['middle_claim_waiting'] = True
+                    self.save(job,state)
                 raise
             if not state.get('messages'):
                 if state.get('collection_retry_at', 0) > time.time():
@@ -691,7 +1007,10 @@ class LiveRunner:
                 code = state.get('collection_failure_code')
                 if not code:
                     try:
-                        self.collect(job,state)
+                        if state.get('realtime_prepared'):
+                            self.stage_realtime_messages(job, state)
+                        else:
+                            self.collect(job,state)
                     except (ImageRateWait, WebRateWait) as exc:
                         state.update(stage='waiting_for_collection', collection_retry_code=exc.code,
                                      collection_retry_at=exc.retry_at)
@@ -705,10 +1024,13 @@ class LiveRunner:
                         if (exc.code in RETRYABLE_COLLECTION_CODES and self.source != 'google_images'
                                 and not (self.source == 'google_web' and exc.code == 'upstream_rate_limited')):
                             delay = retry_interval(exc.code)
+                            if exc.code == 'google_web_rate_wait' and job.get('queue_expires_at'):
+                                delay = 3
                             now_ts = time.time()
                             limit = job['deadline_at'].timestamp()
                             if self.source == 'google_web':
-                                limit -= WEB_DELIVERY_RESERVE_SECONDS
+                                limit -= (WEBSITE_WEB_DELIVERY_RESERVE_SECONDS if job.get('queue_expires_at')
+                                          else WEB_DELIVERY_RESERVE_SECONDS)
                             # Never schedule a retry at (or past) the delivery
                             # deadline: that turns a transient wait into a silent
                             # multi-minute sleep and hides the real reason. If no
@@ -729,6 +1051,9 @@ class LiveRunner:
                         self.save(job, state)
                 if code:
                     self.fail_collection(job, state, code)
+                    return
+                if fast_path:
+                    # Persist the result before opening an ingest slot.
                     return
             self.heartbeat(job,state)
             rows=[dict(payload=m, dataset_id=m['dataset_id'], record_key=m['source']['source_record_key']) for m in state['messages']]
@@ -773,21 +1098,83 @@ class LiveRunner:
         self.finish_readback(job, state)
 
     def finish_readback(self, job, state):
+        if job.get('payload_deferred'):
+            job = self.load_step_job(job)
+            if job['status'] != 'running':
+                return
+            state = job['response']
         record=verified_record(self.reader,state,self.config.whale_dataset_id,self.config.whale_source_platform,batch=True)
         response=dict(provider='middle',middle_query_id=state['middle_query_id'],
                       platform_task_ids=state['platform_task_ids'],readback_verified=True,
                       download_ready=True,stage='readback_verified',middle_record=record,
                       fetched_at=record['completed_at'], persistence_receipts=state['receipts'])
+        if self.source == 'google_web':
+            response['standard_body_readback_verified'] = False
         if self.store.finish(job['id'],'succeeded',response):
             self.stop_campaign(state, 'succeeded')
 
+    def advance_owned(self, job):
+        # Each worker owns its HTTP session, while Consumer requests retain
+        # the existing platform pacing and the dispatcher alone claims tasks.
+        import requests
+        if job.get('payload_deferred'):
+            job = self.load_step_job(job)
+            if job['status'] != 'running':
+                return
+        worker = copy.copy(self)
+        worker.collector = copy.copy(self.collector)
+        with requests.Session() as session:
+            worker.collector.session = session
+            worker.advance(job, defer_readback=True, owned_only=True)
+
+    def load_step_job(self, job):
+        with self.store.base.connect() as db:
+            return db.execute('''SELECT j.*, EXISTS(SELECT 1 FROM sf_google_realtime_serp_runs r
+                WHERE r.job_id=j.id AND r.account_id=j.account_id) AS serp_run
+                FROM sf_jobs j WHERE j.id=%s''', (job['id'],)).fetchone()
+
+    def handle_step_error(self, job, exc):
+        if isinstance(exc, ProductError) and exc.code in (
+                'middle_unauthorized','middle_entitlement_denied','middle_credit_required',
+                'middle_persistence_failed','middle_empty_results','middle_completion_invalid','middle_ingest_rejected'):
+            current = self.store.job(job['account_id'], str(job['id']))
+            state = current['response'] or {}
+            if state.get('middle_query_id'):
+                try:
+                    self.middle.cancel(state['middle_query_id'])
+                except Exception:
+                    return  # Preserve binding until cancellation is confirmed.
+            self.stop_campaign(state, 'failed')
+            self.store.finish(job['id'], 'failed', state, exc.code)
+        LOG.warning('middle job %s: %s %s', job['id'], type(exc).__name__,
+                    getattr(exc, 'code', getattr(exc, 'status_code', '')))
+
     def run(self):
-        with self.store.base.connect() as leader, ThreadPoolExecutor(max_workers=1, thread_name_prefix='live-readback') as pool:
+        lanes = 1
+        if SOURCE_PLATFORMS[self.source] == 'google_search':
+            slots = os.getenv('SEARCHFLOW_WEB_COLLECTION_SLOTS')
+            if slots is None:
+                try:
+                    slots = Path('/app/state/web-live-collection-slots').read_text().strip()
+                except FileNotFoundError:
+                    slots = '1'
+            lanes = int(slots)
+        if not 1 <= lanes <= 100:
+            raise ValueError('Invalid live Web collection slot count')
+        with (self.store.base.connect() as leader,
+              ThreadPoolExecutor(max_workers=1, thread_name_prefix='live-readback') as pool,
+              ThreadPoolExecutor(max_workers=lanes, thread_name_prefix='live-collect') as collection,
+              web_queue_listener(leader, self.source == 'google_web'),
+              ExitStack() as inventory_context):
             lock_id = {'google_search': 11, 'google_news': 12, 'google_trends': 13}[SOURCE_PLATFORMS[self.source]]
             if not leader.execute('SELECT pg_try_advisory_lock(20261111,%s) acquired', (lock_id,)).fetchone()['acquired']:
                 raise RuntimeError('Middle runner is already running')
             leader.commit()
-            self.collector.register()
+            if lanes > 1:
+                self.collector.max_concurrency = lanes
+            if self.source == 'google_web' and self.config.default_proxy_profile == 'private':
+                from .google_serp_egress import exit_inventory
+                inventory_context.enter_context(exit_inventory(self.proxy_pool, 'private'))
             sources = ('google_web', 'google_images') if SOURCE_PLATFORMS[self.source] == 'google_search' else (self.source,)
             runners = {}
             for source in sources:
@@ -807,12 +1194,35 @@ class LiveRunner:
                                       config=self.config, deadline_lookup=lookup)
             for runner in runners.values():
                 runner.direct = self.direct
+            if self.source == 'google_web':
+                inventory_context.enter_context(self.realtime_precollection())
+            registered = False
+            LOG.info('middle live source=%s collection_slots=%s', self.source, lanes)
             next_heartbeat = 0
             delivery = None
             retry_delivery_at = {}
+            collecting = {}
+            direct_dispatch = None
+            retry_collection_at = {}
             while True:
-                with self.store.base.connect() as db:
-                    jobs=db.execute("SELECT * FROM sf_jobs WHERE parameters->>'provider'='middle' AND coalesce(parameters->>'source','google_web')=ANY(%s) AND (status IN('queued','running') OR (status='cancelled' AND response IS NOT NULL AND response->>'stage'<>'cancelled_synced')) ORDER BY created_at LIMIT 10", (list(sources),)).fetchall()
+                # Reap completed steps before reading their persisted states.
+                # A worker completing during the query stays marked in flight
+                # until the next poll, so a stale row cannot dispatch it twice.
+                for job_id, (runner, job, future) in list(collecting.items()):
+                    if not future.done():
+                        continue
+                    del collecting[job_id]
+                    retry_collection_at[job_id] = time.monotonic() + 4
+                    try:
+                        future.result()
+                    except Exception as exc:
+                        runner.handle_step_error(job, exc)
+                if direct_dispatch is not None and direct_dispatch.done():
+                    try:
+                        direct_dispatch.result()
+                    except Exception as exc:
+                        LOG.warning('direct dispatch: %s', type(exc).__name__)
+                    direct_dispatch = None
                 if delivery and delivery[1].done():
                     job_id, future = delivery
                     try:
@@ -821,48 +1231,95 @@ class LiveRunner:
                         retry_delivery_at[job_id] = time.monotonic() + 15
                         LOG.warning('middle readback %s: %s %s', job_id, type(exc).__name__, getattr(exc, 'code', ''))
                     delivery = None
+                with self.store.base.connect() as db:
+                    jobs=db.execute("""SELECT id,status,account_id,parameters,deadline_at,enqueued_at,
+                        queue_expires_at,idempotency_key,
+                        EXISTS(SELECT 1 FROM sf_google_realtime_serp_runs r WHERE r.job_id=sf_jobs.id
+                            AND r.account_id=sf_jobs.account_id) AS serp_run,
+                        response - 'messages' - 'receipts' AS response,
+                        (response ? 'messages' OR response ? 'receipts') AS payload_deferred
+                        FROM sf_jobs WHERE parameters->>'provider'='middle'
+                        AND coalesce(parameters->>'source','google_web')=ANY(%s)
+                        AND (response ? 'middle_query_id' OR response ? 'realtime_prepared'
+                             OR NOT EXISTS(SELECT 1 FROM sf_google_realtime_serp_runs r WHERE r.job_id=sf_jobs.id))
+                        AND (status IN('queued','running') OR (status='cancelled' AND response IS NOT NULL
+                             AND response ? 'middle_query_id'
+                             AND response->>'stage' IS DISTINCT FROM 'cancelled_synced'))
+                        ORDER BY (status='queued' AND enqueued_at IS NULL),created_at,id
+                        LIMIT %s""", (list(sources), max(2 * lanes, 20))).fetchall()
                 active_ids = {job['id'] for job in jobs}
                 retry_delivery_at = {key: value for key, value in retry_delivery_at.items()
                                      if key in active_ids and value > time.monotonic()}
+                retry_collection_at = {key: value for key, value in retry_collection_at.items()
+                                        if key in active_ids and value > time.monotonic()}
+                website_active = any(job['status'] in ('queued', 'running') for job in jobs)
                 if time.monotonic() >= next_heartbeat:
                     try:
-                        self.collector.heartbeat(int(any(job['status'] in ('queued', 'running') for job in jobs)))
+                        if not registered:
+                            self.collector.register()
+                            registered = True
+                        load = len(collecting) + int(direct_dispatch is not None) if lanes > 1 else int(website_active)
+                        self.collector.heartbeat(load)
                         next_heartbeat = time.monotonic() + 15
                     except Exception as exc:
                         LOG.warning('middle collector heartbeat: %s', type(exc).__name__)
                         time.sleep(5)
                         continue
                 try:
-                    if self.direct.poll(allow_claim=not any(job['status'] in ('queued','running') for job in jobs)):
-                        time.sleep(2)
-                        continue
+                    if lanes == 1:
+                        if self.direct.poll(allow_claim=not website_active):
+                            time.sleep(2)
+                            continue
+                    elif direct_dispatch is None and len(collecting) < lanes:
+                        # Already-claimed external tasks must not wait for all
+                        # website workers to become idle before processing.
+                        if not website_active or self.direct.has_ready():
+                            direct_dispatch = collection.submit(self.direct.poll, allow_claim=not website_active,
+                                                                report_load=False)
                 except Exception as exc:
                     LOG.warning('direct dispatch: %s', type(exc).__name__)
-                for job in sorted(jobs, key=lambda row: row['status'] != 'queued'):
+                occupied = sum(job['status'] == 'running' and (job['response'] or {}).get('stage') != 'readback_pending'
+                               or job['status'] == 'queued' and job.get('enqueued_at') is not None for job in jobs)
+                admissions = 0
+                running_ingest = sum(bool(job.get('payload_deferred')) for _, job, _ in collecting.values())
+                for job in jobs:
                     runner = runners[job['parameters'].get('source', 'google_web')]
                     state = job['response'] or {}
-                    if delivery and delivery[0] == job['id']:
+                    if job['id'] in collecting or delivery and delivery[0] == job['id']:
                         continue
                     if job['status'] == 'running' and job['deadline_at'] > now() and state.get('stage') == 'readback_pending':
                         if delivery is None and job['id'] not in retry_delivery_at:
                             delivery = (job['id'], pool.submit(runner.finish_readback, job, state))
                         continue
                     try:
-                        runner.advance(job, admission_only=job['status'] == 'queued', defer_readback=True)
+                        queued = job['status'] == 'queued'
+                        expiry = job.get('queue_expires_at') or job['deadline_at']
+                        if queued and not job.get('enqueued_at') and expiry > now():
+                            if occupied >= lanes:
+                                continue
+                            occupied += 1
+                        if lanes > 1 and queued and expiry > now():
+                            if admissions >= MAX_WEB_ADMISSIONS_PER_TICK:
+                                continue
+                            admissions += 1
+                        if lanes > 1 and job['status'] == 'running' and state.get('task') and job['deadline_at'] > now():
+                            ingest = bool(job.get('payload_deferred'))
+                            if (len(collecting) + int(direct_dispatch is not None) < lanes and job['id'] not in retry_collection_at
+                                    and (not ingest or running_ingest < MAX_PARALLEL_INGEST_STEPS)):
+                                collecting[job['id']] = (runner, job, collection.submit(runner.advance_owned, job))
+                                running_ingest += ingest
+                            continue
+                        options = dict(admission_only=queued, defer_readback=True)
+                        if lanes > 1:
+                            options['prepare_only'] = True
+                        runner.advance(runner.load_step_job(job) if job.get('payload_deferred') else job, **options)
                     except Exception as exc:
-                        if isinstance(exc, ProductError) and exc.code in ('middle_unauthorized','middle_entitlement_denied','middle_credit_required','middle_persistence_failed','middle_empty_results','middle_completion_invalid','middle_ingest_rejected'):
-                            current = self.store.job(job['account_id'],str(job['id']))
-                            state = current['response'] or {}
-                            if state.get('middle_query_id'):
-                                try: self.middle.cancel(state['middle_query_id'])
-                                except Exception: continue  # preserve binding until cancellation confirmed
-                            self.stop_campaign(state,'failed')
-                            self.store.finish(job['id'],'failed',state,exc.code)
-                        # No upstream bodies, credentials or exception strings.
-                        LOG.warning('middle job %s: %s %s', job['id'], type(exc).__name__,
-                                    getattr(exc, 'code', getattr(exc, 'status_code', '')),
-                                    exc_info=not isinstance(exc, ProductError))
-                time.sleep(5)
+                        runner.handle_step_error(job, exc)
+                delay = 1 if lanes > 1 and jobs else 5
+                if self.source == 'google_web':
+                    wait_for_web_queue(leader, delay)
+                else:
+                    time.sleep(delay)
 
 
 if __name__ == '__main__':

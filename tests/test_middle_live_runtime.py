@@ -36,6 +36,31 @@ def sample():
 
 
 class MiddleLiveTests(unittest.TestCase):
+    def setUp(self):
+        wakeup = patch('realtime.middle_live_runtime.wait_for_web_queue',
+                       side_effect=lambda _, delay: time.sleep(delay))
+        wakeup.start()
+        self.addCleanup(wakeup.stop)
+
+    def test_realtime_admission_cannot_reserve_middle_credits_before_local_snapshot(self):
+        runner = object.__new__(LiveRunner)
+        runner.source = 'google_web'
+        runner.middle, runner.collector = Mock(), Mock()
+        job = dict(status='running', response={'stage': 'collecting_realtime'}, serp_run=True)
+        runner.advance(job)
+        runner.middle.create.assert_not_called()
+        runner.collector.register.assert_not_called()
+
+    def test_precollection_shutdown_joins_before_releasing_leader(self):
+        runner = object.__new__(LiveRunner)
+        with patch('realtime.middle_live_runtime.threading.Thread') as thread:
+            with runner.realtime_precollection():
+                stop = thread.call_args.kwargs['args'][0]
+                self.assertFalse(stop.is_set())
+                thread.return_value.start.assert_called_once()
+            self.assertTrue(stop.is_set())
+            thread.return_value.join.assert_called_once_with()
+
     def test_multi_result_readback_batches_and_checks_exact_pinned_payloads(self):
         state, reader, doc, version = sample()
         second = copy.deepcopy(version)
@@ -56,6 +81,28 @@ class MiddleLiveTests(unittest.TestCase):
         self.assertEqual([c.args[1] for c in reader._request.call_args_list],
                          ['/v1/documents/batch-get', '/v1/versions/batch-get'])
         reader._read_pair.assert_not_called()
+
+    def test_web_readback_uses_one_pinned_batch_for_more_than_25_results(self):
+        state, reader, doc, version = sample()
+        template = state['messages'][0]
+        pairs = [(doc, version)]
+        for index in range(1, 26):
+            document_id, version_id, external_id = f'doc-{index}', f'ver-{index}', f'url:{index}'
+            item = copy.deepcopy(template)
+            item['content']['external_content_id'] = external_id
+            payload = item['content']['platform_payload']
+            payload['record']['occurrences'][0]['occurrence_id'] = f'occ-{index}'
+            state['messages'].append(item)
+            state['receipts'].append(dict(status='accepted', document_id=document_id, version_id=version_id))
+            pairs.append((dict(doc,id=document_id,external_content_id=external_id),
+                          dict(version,document_id=document_id,version_id=version_id,
+                               version=dict(document_id=document_id,version_id=version_id),
+                               platform_payload=payload)))
+        reader.read_pairs = Mock(return_value=pairs)
+        result = verified_record(reader, state, 'social_media_raw', batch=True)
+        self.assertEqual(len(result['occurrences']), 26)
+        reader.read_pairs.assert_called_once()
+        self.assertEqual(len(reader.read_pairs.call_args.args[0]), 26)
 
     def test_intake_advances_while_previous_readback_is_blocked(self):
         runner = object.__new__(LiveRunner)
@@ -101,6 +148,143 @@ class MiddleLiveTests(unittest.TestCase):
         self.assertEqual(failed.exception.code,'middle_ingest_rejected')
         runner.collector.session.post.assert_not_called()
 
+    def test_two_owned_jobs_execute_together_while_third_stays_queued(self):
+        runner = object.__new__(LiveRunner)
+        runner.source = 'google_web'
+        runner.config, runner.collector, runner.store, runner.middle = Mock(), Mock(), Mock(), Mock()
+        db = MagicMock()
+        runner.store.base.connect.return_value.__enter__ = Mock(return_value=db)
+        runner.store.base.connect.return_value.__exit__ = Mock(return_value=False)
+        db.execute.return_value.fetchone.return_value = {'acquired': True}
+        deadline = now() + timedelta(minutes=15)
+        jobs = [dict(id=i,status='running',parameters=dict(source='google_web'),deadline_at=deadline,
+                     response={'task': {'id': i}}) for i in ('a', 'b')]
+        jobs.append(dict(id='c',status='queued',parameters=dict(source='google_web'),deadline_at=deadline,response=None))
+        db.execute.return_value.fetchall.return_value = jobs
+        both = {job['id']: Event() for job in jobs[:2]}
+        release = Event()
+        def run(job):
+            both[job['id']].set()
+            release.wait(2)
+        runner.advance_owned = Mock(side_effect=run)
+        runner.advance = Mock()
+        def verify(_):
+            try:
+                self.assertTrue(all(event.wait(1) for event in both.values()))
+            finally:
+                release.set()
+            raise StopIteration
+        with (patch.dict('os.environ', SEARCHFLOW_WEB_COLLECTION_SLOTS='2'),
+              patch('realtime.middle_direct.DirectTasks') as direct,
+              patch('realtime.middle_live_runtime.SearchMiddlePlatformClient'),
+              patch('realtime.middle_live_runtime.time.sleep', side_effect=verify)):
+            direct.return_value.poll.return_value = False
+            direct.return_value.has_ready.return_value = False
+            with self.assertRaises(StopIteration):
+                runner.run()
+        self.assertEqual(runner.collector.max_concurrency, 2)
+        runner.advance.assert_not_called()
+
+    def test_worker_finishing_during_queue_read_is_not_dispatched_twice(self):
+        runner = object.__new__(LiveRunner)
+        runner.source = 'google_web'
+        runner.config, runner.collector, runner.store, runner.middle = Mock(), Mock(), MagicMock(), Mock()
+        db = runner.store.base.connect.return_value.__enter__.return_value
+        db.execute.return_value.fetchone.return_value = {'acquired': True}
+        job = dict(id='a', status='running', parameters={'source':'google_web'},
+                   deadline_at=now()+timedelta(minutes=5), response={'task':{'id':'a'}})
+        future = Mock()
+        future.done.return_value = False
+        reads = []
+        def fetch():
+            reads.append(True)
+            if len(reads) == 2:
+                future.done.return_value = True
+            return [job]  # The second read captured state before the worker wrote it.
+        db.execute.return_value.fetchall.side_effect = fetch
+        readback_pool, collection_pool = MagicMock(), MagicMock()
+        readback_pool.__enter__.return_value = readback_pool
+        collection_pool.__enter__.return_value = collection_pool
+        collection_pool.submit.return_value = future
+        with (patch.dict('os.environ', SEARCHFLOW_WEB_COLLECTION_SLOTS='2'),
+              patch('realtime.middle_direct.DirectTasks') as direct,
+              patch('realtime.middle_live_runtime.SearchMiddlePlatformClient'),
+              patch.object(runner, 'realtime_precollection'),
+              patch('realtime.middle_live_runtime.ThreadPoolExecutor', side_effect=[readback_pool, collection_pool]),
+              patch('realtime.middle_live_runtime.time.sleep', side_effect=[None, StopIteration])):
+            direct.return_value.poll.return_value = False
+            direct.return_value.has_ready.return_value = False
+            with self.assertRaises(StopIteration):
+                runner.run()
+        collection_pool.submit.assert_called_once_with(runner.advance_owned, job)
+
+    def test_claimed_direct_task_runs_while_a_website_collector_is_busy(self):
+        runner = object.__new__(LiveRunner)
+        runner.source = 'google_web'
+        runner.config, runner.collector, runner.store, runner.middle = Mock(), Mock(), MagicMock(), Mock()
+        db = runner.store.base.connect.return_value.__enter__.return_value
+        db.execute.return_value.fetchone.return_value = {'acquired': True}
+        job = dict(id='web', status='running', parameters={'source':'google_web'},
+                   deadline_at=now()+timedelta(minutes=5), response={'task':{'id':'web'}})
+        db.execute.return_value.fetchall.return_value = [job]
+        web_started, direct_started, release = Event(), Event(), Event()
+
+        def collect_website(_):
+            web_started.set()
+            release.wait(3)
+
+        def collect_direct(*, allow_claim, report_load):
+            self.assertFalse(allow_claim)
+            self.assertFalse(report_load)
+            direct_started.set()
+
+        def after_tick(_):
+            if not web_started.is_set():
+                self.assertTrue(web_started.wait(1))
+            if direct.return_value.has_ready.call_count > 1:
+                try:
+                    self.assertTrue(direct_started.wait(1))
+                finally:
+                    release.set()
+                raise StopIteration
+            if after_tick.called:
+                release.set()
+                raise AssertionError('the runner did not schedule the direct task while the website task was active')
+            after_tick.called = True
+
+        after_tick.called = False
+        runner.advance_owned = Mock(side_effect=collect_website)
+        with (patch.dict('os.environ', SEARCHFLOW_WEB_COLLECTION_SLOTS='2'),
+              patch('realtime.middle_direct.DirectTasks') as direct,
+              patch('realtime.middle_live_runtime.SearchMiddlePlatformClient'),
+              patch('realtime.middle_live_runtime.time.sleep', side_effect=after_tick)):
+            direct.return_value.has_ready.side_effect = [False, True]
+            direct.return_value.poll.side_effect = collect_direct
+            with self.assertRaises(StopIteration):
+                runner.run()
+
+    def test_large_queue_limits_intake_work_before_next_dispatch_tick(self):
+        runner = object.__new__(LiveRunner)
+        runner.source = 'google_web'
+        runner.config, runner.collector, runner.store, runner.middle = Mock(), Mock(), MagicMock(), Mock()
+        runner.advance = Mock()
+        db = runner.store.base.connect.return_value.__enter__.return_value
+        db.execute.return_value.fetchone.return_value = {'acquired': True}
+        deadline = now() + timedelta(minutes=15)
+        jobs = [dict(id=i,status='queued',parameters=dict(source='google_web'),
+                     deadline_at=deadline,response=None) for i in range(100)]
+        db.execute.return_value.fetchall.return_value = jobs
+        with (patch.dict('os.environ', SEARCHFLOW_WEB_COLLECTION_SLOTS='100'),
+              patch('realtime.middle_direct.DirectTasks') as direct,
+              patch('realtime.middle_live_runtime.SearchMiddlePlatformClient'),
+              patch('realtime.middle_live_runtime.time.sleep',side_effect=StopIteration)):
+            direct.return_value.poll.return_value = False
+            direct.return_value.has_ready.return_value = False
+            with self.assertRaises(StopIteration):
+                runner.run()
+        self.assertEqual([call.args[0]['id'] for call in runner.advance.call_args_list], list(range(4)))
+        self.assertTrue(all(call.kwargs['prepare_only'] for call in runner.advance.call_args_list))
+
     def test_download_uses_pinned_payload_even_when_current_version_changes(self):
         state,reader,_,_=sample()
         record=verified_record(reader,state,'social_media_raw')
@@ -145,6 +329,7 @@ class MiddleLiveTests(unittest.TestCase):
     def test_cancellation_and_deadline_cancel_upstream_before_any_collection(self):
         for status,deadline in [('cancelled',now()+timedelta(minutes=1)),('running',now()-timedelta(seconds=1))]:
             runner=object.__new__(LiveRunner)
+            runner.source = 'google_web'
             runner.store=Mock();runner.middle=Mock();runner.stop_campaign=Mock()
             runner.store.base.connect.return_value.__enter__=Mock(return_value=Mock())
             runner.store.base.connect.return_value.__exit__=Mock()
@@ -167,6 +352,27 @@ class MiddleLiveTests(unittest.TestCase):
         runner.advance(job)
         runner.fail_collection.assert_called_once_with(job,state,'google_query_inflight')
 
+    def test_blocked_first_page_reports_terminal_failure_before_ingest(self):
+        runner = object.__new__(LiveRunner)
+        runner.store = MagicMock()
+        runner.middle, runner.collector = Mock(), Mock()
+        runner.heartbeat, runner.save, runner.stop_campaign = Mock(), Mock(), Mock()
+        runner.source = 'google_web'
+        runner.middle.status.return_value = {'platform_status': 'pending'}
+        runner.collect = Mock(side_effect=ProductError('serp_page1_blocked', 'blocked', 503))
+        state = dict(middle_query_id='lq_1', platform_task_ids=['task_1'],
+                     task={'id': 'task_1'}, platform_status='pending', messages=[])
+        job = dict(id='job', account_id='owner', status='running',
+                   deadline_at=now() + timedelta(minutes=5), response=state)
+
+        runner.advance(job)
+
+        runner.collector.post.assert_called_once_with(
+            '/v1/collection/tasks/task_1/fail',
+            dict(agent_id=runner.collector.agent_id, message='serp_page1_blocked', retry=False))
+        runner.store.finish.assert_called_once_with('job', 'failed', state, 'serp_page1_blocked')
+        self.assertEqual(state['messages'], [])
+
     def test_retry_stays_before_deadline_when_time_remains(self):
         runner=object.__new__(LiveRunner)
         runner.store=Mock();runner.store.base.connect.return_value.__enter__=Mock(return_value=Mock())
@@ -183,6 +389,7 @@ class MiddleLiveTests(unittest.TestCase):
 
     def test_create_retry_keeps_tenant_and_original_idempotency(self):
         runner=object.__new__(LiveRunner);runner.collector=Mock();runner.middle=Mock();runner.store=Mock();runner.save=Mock()
+        runner.source = 'google_web'
         runner.middle.create.side_effect=ProductError('middle_transport_unknown','unknown',503)
         job=dict(id='job',account_id='owner',status='queued',deadline_at=now()+timedelta(minutes=1),response=None,
                  idempotency_key='same',parameters=dict(query='battery',source='google_web',region='US',language='en',provider='middle',depth=10))
@@ -190,6 +397,30 @@ class MiddleLiveTests(unittest.TestCase):
             with self.assertRaises(ProductError):runner.advance(job)
         for call in runner.middle.create.call_args_list:
             self.assertEqual(call.args,('owner',dict(query='battery',source='google_web',region='US',language='en'),'same'))
+
+    def test_web_claim_reuses_validated_create_identity_until_reconciliation(self):
+        runner = object.__new__(LiveRunner)
+        runner.source = 'google_web'
+        runner.middle, runner.collector, runner.config, runner.save = Mock(), Mock(), Mock(), Mock()
+        runner.collector.source = 'google_web'
+        deadline = now() + timedelta(minutes=5)
+        state = dict(middle_query_id='query', platform_task_ids=['task'],
+                     platform_status='pending', deadline_at=deadline.isoformat())
+        job = dict(status='running', deadline_at=deadline, response=state)
+        runner.collector.post.return_value = {'tasks': []}
+        runner.advance(job, prepare_only=True)
+        runner.middle.status.assert_not_called()
+        runner.collector.register.assert_not_called()
+        self.assertTrue(state['middle_claim_waiting'])
+        runner.advance(job, prepare_only=True)
+        self.assertEqual(runner.collector.post.call_count, 1)
+        state['middle_status_check_at'] = 0
+        runner.middle.status.return_value = dict(platform_status='pending', deadline_at=deadline.isoformat())
+        runner.collector.post.return_value = {'tasks':[{'id':'task','payload':{'live_query_id':'query'}}]}
+        runner.advance(job, prepare_only=True)
+        runner.middle.status.assert_called_once_with('query')
+        self.assertEqual(state['task']['id'], 'task')
+        self.assertNotIn('middle_claim_waiting', state)
 
 
 class LiveObservationIdentityTests(unittest.TestCase):
@@ -260,7 +491,7 @@ class TrendsSelectedLinksTests(unittest.TestCase):
                                                   dict(keyword='Topic two',articles=[dict(article),dict(title='Other',link='https://example.org/other')])]))
         runner.links.connect.return_value.__enter__.return_value.execute.return_value.fetchall.return_value=[row]
         state=dict(middle_query_id='lq_test',platform_task_ids=['task'],task=dict(payload=dict(max_items=10)))
-        def message(row,item,config,task):
+        def message(row,item,config,task,*,search_snapshot=False):
             return None,dict(content=dict(external_content_id=item['link']),source={},discovery={})
         with patch('realtime.middle_live_runtime.task_spec',return_value=dict(max_items=10,google_pages=1)),patch('realtime.middle_live_runtime.link_message',side_effect=message):
             runner.collect(dict(id='job',deadline_at=now()+timedelta(minutes=5)),state)

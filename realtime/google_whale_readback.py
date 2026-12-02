@@ -251,8 +251,9 @@ class WhaleReadbackClient:
         }
 
 
-    def verify_many(self, targets):
-        """Read at most 100 targets; per-item failures never become empty successes."""
+    def _read_batches(self, targets, *, include_body=False):
+        if type(include_body) is not bool:
+            raise DomainError('invalid_argument', 'include_body must be boolean')
         if not isinstance(targets, list) or not 1 <= len(targets) <= 100 or any(not isinstance(t, ReadbackTarget) for t in targets):
             raise DomainError('invalid_argument', 'Readback requires 1-100 typed targets')
         documents = {}
@@ -270,7 +271,7 @@ class WhaleReadbackClient:
                 documents[row['document_id']] = row
         pairs = list(dict.fromkeys((t.document_id, t.version_id) for t in targets))
         response = self._request('POST', '/v1/versions/batch-get', body={
-            'items': [{'document_id': d, 'version_id': v} for d, v in pairs], 'include_body': False})
+            'items': [{'document_id': d, 'version_id': v} for d, v in pairs], 'include_body': include_body})
         versions = {}
         rows = response.get('versions')
         if not isinstance(rows, list):
@@ -282,19 +283,47 @@ class WhaleReadbackClient:
             if pair not in pairs or pair in versions:
                 raise DomainError('source_error', 'Whale version batch identity differs', 503)
             versions[pair] = row
+        return documents, versions
+
+    @staticmethod
+    def _batch_pair(target, documents, versions):
+        document = documents.get(target.document_id)
+        version = versions.get((target.document_id, target.version_id))
+        if document is None or version is None:
+            raise DomainError('not_covered', 'Whale omitted a requested item', 404)
+        if document.get('error'):
+            code = document['error'].get('code') if isinstance(document['error'], dict) else None
+            raise DomainError('not_authorized' if code == 'forbidden' else 'not_covered',
+                              'Whale document unavailable', 403 if code == 'forbidden' else 404)
+        return document.get('document'), version
+
+    def verify_many(self, targets):
+        """Read at most 100 targets; per-item failures never become empty successes."""
+        documents, versions = self._read_batches(targets)
         outcomes = []
         for target in targets:
             item = dict(document_id=target.document_id, version_id=target.version_id)
             try:
-                document = documents.get(target.document_id)
-                version = versions.get((target.document_id, target.version_id))
-                if document is None or version is None:
-                    raise DomainError('not_covered', 'Whale omitted a requested item', 404)
-                if document.get('error'):
-                    code = document['error'].get('code') if isinstance(document['error'], dict) else None
-                    raise DomainError('not_authorized' if code == 'forbidden' else 'not_covered', 'Whale document unavailable', 403 if code == 'forbidden' else 404)
-                item['proof'] = self._proof(target, document.get('document'), version)
+                item['proof'] = self._proof(target, *self._batch_pair(target, documents, versions))
             except DomainError as error:
                 item['error'] = error.code
             outcomes.append(item)
+        return outcomes
+
+    def read_pairs(self, targets):
+        """Read the exact pinned document/version pairs in input order."""
+        documents, versions = self._read_batches(targets)
+        return [self._batch_pair(target, documents, versions) for target in targets]
+
+    def read_pinned_many(self, targets, *, include_body=False):
+        """Return verified immutable versions; preserve every per-target failure."""
+        documents, versions = self._read_batches(targets, include_body=include_body)
+        outcomes = []
+        for target in targets:
+            try:
+                document, version = self._batch_pair(target, documents, versions)
+                proof = self._proof(target, document, version)
+                outcomes.append(dict(proof=proof, version=version))
+            except DomainError as error:
+                outcomes.append(dict(error=error.code))
         return outcomes

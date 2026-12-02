@@ -10,6 +10,7 @@ from realtime.data_capability_store import CapabilityData
 from realtime.data_capability_export import export_job
 from realtime.product import ProductError
 from tests.test_data_capability_facts import parameters, result
+from tests.search_budget_fixture import configure_fixture_search_budget, clear_fixture_search_calls
 
 
 @unittest.skipUnless(os.getenv('TEST_DATABASE_URL'), 'requires isolated PostgreSQL')
@@ -19,6 +20,7 @@ class CapabilityStoreTests(unittest.TestCase):
         self.data = CapabilityData(os.environ['TEST_DATABASE_URL'], clock=lambda: self.now)
         self.data.initialize()
         self.tenant = 'facts-' + str(uuid4())
+        configure_fixture_search_budget(self.data, [self.tenant])
         self.data.configure_budget(self.tenant, 'USD', '100', '100')
         self.grants = {cap: dict(capability=cap, status='approved', provider=self.tenant,
                                 license_id='fixture-only', allowed_use='isolated_test', retention_days=1,
@@ -27,6 +29,7 @@ class CapabilityStoreTests(unittest.TestCase):
                        for cap in ('trends_history', 'keyword_volume', 'aio_answer', 'ai_mode_answer')}
 
     def tearDown(self):
+        clear_fixture_search_calls(self.data, self.tenant)
         with self.data.connect() as db:
             db.execute('DELETE FROM sf_capability_fact_rows WHERE observation_id IN (SELECT id FROM sf_capability_observations WHERE tenant_id=%s)', (self.tenant,))
             db.execute('DELETE FROM sf_capability_job_observations WHERE job_id IN (SELECT id FROM sf_capability_jobs WHERE tenant_id=%s)', (self.tenant,))

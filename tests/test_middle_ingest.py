@@ -48,6 +48,27 @@ class MessageTests(unittest.TestCase):
         item['date']='2026-10-01T00:00:00Z'
         self.assertEqual(link_message(row,item,Config())[1]['content']['published_at'],'2026-10-01T00:00:00+00:00')
 
+    def test_live_web_snapshot_text_requires_observed_title_domain_and_snippet(self):
+        from realtime.middle_live_runtime import bind_live_observation
+
+        row = dict(query='research', source='google_web', page=1, completed_at=datetime.now(timezone.utc),
+                   request_id=str(uuid4()), campaign_id=str(uuid4()), response={})
+        item = dict(link='https://example.org/a', title='Real title', snippet='Actual snippet')
+        old_key, _ = link_message(row, item, Config())
+        key, message = link_message(row, item, Config(), search_snapshot=True)
+        self.assertNotEqual(key, old_key)
+        self.assertEqual(message['content']['body_text'], 'Real title\nexample.org\nActual snippet')
+        self.assertIn('body', message['provided_capabilities'])
+        self.assertEqual(message['discovery']['metadata']['text_role'], 'serp_title_domain_snippet')
+        bound = bind_live_observation(message, query_id='query', task_id='task',
+                                      record=dict(occurrences=[item], completed_at='observed'))
+        self.assertEqual(bound['content']['platform_payload']['search_snapshot_text'],
+                         bound['content']['body_text'])
+
+        _, incomplete = link_message(row, dict(item, snippet=' '), Config(), search_snapshot=True)
+        self.assertNotIn('body_text', incomplete['content'])
+        self.assertNotIn('body', incomplete['provided_capabilities'])
+
     def test_explicit_https_endpoint_and_redirect_refusal(self):
         from realtime.middle_ingest import collector_endpoint
         config=Config(whale_collector_api_key='test-secret')
@@ -68,6 +89,14 @@ class MessageTests(unittest.TestCase):
             with self.subTest(kind=kind), self.assertRaises(ValueError):
                 task_spec(dict(dataset_id=c.whale_dataset_id, source_platform=c.whale_source_platform,
                                task_type=kind, payload={'keyword': 'one'}), c)
+
+    def test_live_task_scope_is_verified_even_without_query_dataset_echo(self):
+        config = Config(whale_supported_task_types=('live_query',))
+        task = dict(task_type='live_query', dataset_id=config.whale_dataset_id,
+                    source_platform=config.whale_source_platform)
+        for mismatch in (dict(dataset_id='other'), dict(source_platform='reddit')):
+            with self.subTest(mismatch=mismatch), self.assertRaisesRegex(ValueError, '任务数据集或来源'):
+                task_spec({**task, **mismatch}, config)
 
 
 class IngestBatchTests(unittest.TestCase):

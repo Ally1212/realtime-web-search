@@ -457,6 +457,9 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
         import tempfile
         from pathlib import Path
         from realtime.proxy_pool import ProxyRecord
+        from tests.search_budget_fixture import configure_fixture_live_search_budget
+
+        configure_fixture_live_search_budget(self.base, ('google_http',))
 
         directory = self.enterContext(tempfile.TemporaryDirectory())
         config = replace(self.runtime.config, default_proxy_profile='private',
@@ -528,7 +531,7 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
         self.assertEqual(row['state']['receipts'],[])
         self.runtime.collect.assert_called_once()
 
-    def test_image_dispatch_claims_on_shared_platform_and_collects_image_assets(self):
+    def test_image_dispatch_does_not_claim_retired_asset_tasks(self):
         from realtime.middle_collector import image_conditions
 
         task = self.task()
@@ -555,16 +558,13 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
 
         self.collector.post.side_effect = post
         with patch('realtime.serp_worker.run_serp_campaign', side_effect=record) as driver:
-            self.assertTrue(self.runtime.poll(allow_claim=True))
-        driver.assert_called_once()
+            self.assertFalse(self.runtime.poll(allow_claim=True))
+        driver.assert_not_called()
+        claim = next(call for call in self.collector.post.call_args_list if call.args[0].endswith('/claim'))
+        self.assertNotIn('assets', claim.args[1]['declared_capabilities'])
+        self.assertNotIn('condition:other', claim.args[1]['declared_capabilities'])
         with self.base.connect() as db:
-            row = db.execute('SELECT status,state FROM sf_middle_direct_tasks').fetchone()
-        self.assertEqual(row['status'], 'succeeded')
-        messages = row['state']['messages']
-        self.assertEqual(len(messages), 1)
-        self.assertEqual(messages[0]['source']['collection_task_id'], task['id'])
-        self.assertEqual(messages[0]['assets'][0]['media_type'], 'image')
-        self.assertEqual(messages[0]['content']['platform_payload']['assets'], messages[0]['assets'])
+            self.assertEqual(db.execute('SELECT count(*) AS count FROM sf_middle_direct_tasks').fetchone()['count'], 0)
 
     def test_transient_product_error_is_deferred_without_failing_task(self):
         self.runtime.accept(self.task())
@@ -597,6 +597,112 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
         self.assertEqual(row['response']['task']['id'],'ctask_direct')
         self.assertEqual(direct,0)
         self.assertEqual(store.usage(account['account_id'])['reserved'],1)
+
+    def test_cancelled_website_query_cannot_become_a_direct_task(self):
+        from realtime.product import ProductStore
+        from psycopg.types.json import Jsonb
+
+        store = ProductStore(self.dsn)
+        account = store.create_account(dict(name='cancelled website', monthly_limit=5))
+        owner = store.authenticate(account['api_key'], rate_limit=False)
+        job_id, _ = store.submit(owner, dict(query='energy', provider='middle'),
+                                  'cancelled-website-owned', self.runtime.config)
+        state = dict(middle_query_id='lq_direct', platform_task_ids=['ctask_direct'])
+        with self.base.connect() as connection:
+            connection.execute('UPDATE sf_jobs SET response=%s WHERE id=%s', (Jsonb(state), job_id))
+        store.cancel(account['account_id'], job_id)
+        self.assertFalse(self.runtime.accept(self.task()))
+        self.collector.post.assert_called_once_with('/v1/collection/tasks/ctask_direct/fail',
+            dict(agent_id='agent', message='website_job_already_terminal', retry=False))
+        with self.base.connect() as connection:
+            direct = connection.execute('SELECT count(*) count FROM sf_middle_direct_tasks').fetchone()['count']
+            saved = connection.execute('SELECT status,response FROM sf_jobs WHERE id=%s', (job_id,)).fetchone()
+        self.assertEqual(direct, 0)
+        self.assertEqual(saved['status'], 'cancelled')
+        self.assertEqual(saved['response'], state)
+        usage = store.usage(account['account_id'])
+        self.assertEqual((usage['used'], usage['reserved']), (0, 0))
+
+    def test_missing_proxy_inventory_releases_website_quota_without_middle_query(self):
+        import tempfile
+        from pathlib import Path
+        from realtime.product import ProductStore
+        from realtime.proxy_pool import ProxyPool
+
+        store = ProductStore(self.dsn)
+        account = store.create_account(dict(name='proxy admission', monthly_limit=5))
+        owner = store.authenticate(account['api_key'], rate_limit=False)
+        job_id, _ = store.submit(owner, dict(query='energy', provider='middle'),
+                                 'proxy-admission-test', self.runtime.config)
+        self.assertEqual(store.usage(account['account_id'])['reserved'], 1)
+        runner = object.__new__(LiveRunner)
+        runner.store, runner.middle, runner.collector = store, Mock(), Mock()
+        runner.source = 'google_web'
+        with tempfile.TemporaryDirectory() as temporary:
+            runner.config = replace(self.runtime.config, default_proxy_profile='private',
+                                    proxy_cache_dir=Path(temporary))
+            runner.proxy_pool = ProxyPool(runner.config)
+            with self.base.connect() as connection:
+                job = connection.execute('SELECT * FROM sf_jobs WHERE id=%s', (job_id,)).fetchone()
+            runner.advance(job, admission_only=True)
+            runner.advance(job, admission_only=True)
+        runner.middle.create.assert_not_called()
+        runner.collector.register.assert_not_called()
+        with self.base.connect() as connection:
+            saved = connection.execute('SELECT status,charged,campaign_id,response,error_code FROM sf_jobs WHERE id=%s',
+                                       (job_id,)).fetchone()
+        self.assertEqual(saved['status'], 'failed')
+        self.assertEqual(saved['charged'], 0)
+        self.assertIsNone(saved['campaign_id'])
+        self.assertEqual(saved['response']['credit_reservation'], 'not_requested')
+        self.assertNotIn('middle_query_id', saved['response'])
+        self.assertEqual(saved['error_code'], 'proxy_pool_unavailable')
+        usage = store.usage(account['account_id'])
+        self.assertEqual((usage['used'], usage['reserved']), (0, 0))
+
+    def test_unknown_middle_submission_is_durable_before_retry_with_expired_inventory(self):
+        import tempfile
+        from pathlib import Path
+        from realtime.product import ProductStore
+        from realtime.proxy_pool import ProxyPool, ProxyRecord
+
+        store = ProductStore(self.dsn)
+        account = store.create_account(dict(name='unknown submission', monthly_limit=5))
+        owner = store.authenticate(account['api_key'], rate_limit=False)
+        job_id, _ = store.submit(owner, dict(query='energy', provider='middle'),
+                                 'unknown-proxy-admission-test', self.runtime.config)
+        runner = object.__new__(LiveRunner)
+        runner.store, runner.middle, runner.collector = store, Mock(), Mock()
+        runner.source = 'google_web'
+
+        def read_job():
+            with self.base.connect() as connection:
+                return connection.execute('SELECT * FROM sf_jobs WHERE id=%s', (job_id,)).fetchone()
+
+        def unknown(*args, **kwargs):
+            self.assertTrue(read_job()['response']['middle_submission_started'])
+            raise ProductError('middle_transport_unknown', 'unknown', 503)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            runner.config = replace(self.runtime.config, default_proxy_profile='private',
+                                    proxy_cache_dir=Path(temporary))
+            runner.proxy_pool = ProxyPool(runner.config)
+            runner.proxy_pool.cache.publish('private', [ProxyRecord('192.0.2.1', 8080, 'http',
+                last_checked=datetime.now(timezone.utc).isoformat())], None)
+            runner.middle.create.side_effect = unknown
+            with self.assertRaises(ProductError):
+                runner.advance(read_job(), admission_only=True)
+            runner.proxy_pool.cache.publish('private', [], None)
+            runner.middle.create.side_effect = None
+            runner.middle.create.return_value = dict(middle_query_id='lq_recovered', platform_task_ids=['ctask_recovered'])
+            runner.advance(read_job(), admission_only=True)
+        saved = read_job()
+        self.assertEqual(saved['status'], 'running')
+        self.assertEqual(saved['response']['middle_query_id'], 'lq_recovered')
+        self.assertEqual(runner.middle.create.call_count, 2)
+        self.assertEqual(runner.middle.create.call_args_list[0], runner.middle.create.call_args_list[1])
+        usage = store.usage(account['account_id'])
+        self.assertEqual((usage['used'], usage['reserved']), (0, 1))
 
     def test_multiple_persisted_pages_deliver_unique_links_with_page_proof(self):
         task = self.task()

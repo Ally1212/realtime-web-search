@@ -1,5 +1,7 @@
 # SearchFlow 前置访问验证 · 2026-10-27
 
+> 2026-11-24 更新。数据 API 仅需 `Authorization: Bearer <客户 API 密钥>`，可直接查阅 [现行接入指南](https://google.veilo.dev/v1/docs)。下文记录 2026-10-27 的部署方式。
+
 已按最新要求，将原本公开的网站改为**整个站点先输入访问 Key**。此要求覆盖此前“无需登录保护”的历史部署说明。
 
 访问地址：<https://searchflow.20-150-145-162.sslip.io/>
@@ -51,3 +53,16 @@ curl 'https://searchflow.20-150-145-162.sslip.io/v1/usage' \
 - [浏览器验证](../output/playwright/access-gate-20261027/browser.json)
 - [公网端口检查](../output/playwright/access-gate-20261027/ports.json)
 - [登录页桌面截图](../output/playwright/access-gate-20261027/login-desktop.png) · [手机截图](../output/playwright/access-gate-20261027/login-mobile.png)
+# google.veilo.dev 入口（2026-11-23）
+
+- `google.veilo.dev` 的 A 记录为 `20.150.145.162`。应用机共用 HTTPS 入口转发至既有 SearchFlow 网关，同时保留原 sslip.io 入口。
+- 首页要求输入现有站点访问 Key。新签发的登录会话最长 22 小时；已签发的会话按原截止时间到期。Google 登录只在界面显示停用的预留按钮。
+- 访问门私有配置的 `additional_origins` 包含 `https://google.veilo.dev`。可选 `key_expires_at` 接受 UTC Unix 秒时间戳，设置后 Key 校验和已签发会话均受该期限约束。本次保留既有 Key。
+- 证书通过应用机现有 Certbot webroot 签发。回退文件位于应用机项目 `state/veilo-key-login-20261123/backup/`。
+
+## 搜索研究使用站点会话（2026-11-23）
+
+- 正式入口沿用 `/#research`，菜单和标题为「搜索研究」，默认读取历史记录。排名对比、证据与报告、数据说明独立展示，News 和 Trends 统计在历史记录内。
+- `/api/site/research/` 仅接受由访问门验证过的浏览器会话。访问门签发短时研究凭证，应用机网关向研究后台转发该凭证。浏览器不接触服务端凭证，研究请求也不携带站点 Key 或客户 Bearer。
+- 后台固定绑定共享只读工作空间，初始无私有来源授权。已有公开历史可以读取并导出当前页。新增报告、启动实时查询等写接口未开放。
+- 发布只更新站点访问门、两级网关、研究后台和工作台静态页。两机回退文件见各自项目的 `state/site-research-key-20261123/backup/`。

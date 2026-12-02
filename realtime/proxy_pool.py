@@ -399,6 +399,7 @@ class ProxyPool:
         self, profile: str, domain: str, *, sticky_seconds: int | None = None,
         sticky_key: str | None = None, full_pool: bool = False,
         protocols: frozenset[str] | None = None,
+        eligible_keys: set[str] | None = None,
     ) -> tuple[str, str] | None:
         if profile == "direct":
             return None
@@ -410,11 +411,13 @@ class ProxyPool:
             if sticky and sticky[1] > now:
                 record = self._records.get(profile, {}).get(sticky[0])
                 if (record and (protocols is None or record.protocol in protocols)
+                        and (eligible_keys is None or record.key in eligible_keys)
                         and self._cooldown_until(record, domain) <= now):
                     return self._url(profile, record), record.key
             eligible = [
                 record for record in records
                 if (protocols is None or record.protocol in protocols)
+                and (eligible_keys is None or record.key in eligible_keys)
                 and self._cooldown_until(record, domain) <= now
             ]
             if not eligible:

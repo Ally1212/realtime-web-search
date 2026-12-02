@@ -54,6 +54,8 @@ class NativeSourceRoute:
         if isinstance(self.poll_seconds,bool) or not isinstance(self.poll_seconds,(float,int)) or not .01<=self.poll_seconds<=10:raise ValueError('bounded polling required')
         if (not self.adapter.enabled or not isinstance(self.adapter.billing_unit,str) or not self.adapter.billing_unit):
             raise ValueError('explicitly enabled adapter and confirmed billing resolver required')
+        if not isinstance(self.adapter,GoogleAdsVolumeAdapter) and self.adapter.call_ceiling is None:
+            raise ValueError('native search route requires an explicit approved per-call ceiling')
         # AIO and Ads invoices have a third phase/request-id argument. Check
         # wiring without invoking the billing resolver or assuming a zero bill.
         bill=self.adapter._bill if isinstance(self.adapter,GoogleAdsVolumeAdapter) else self.adapter._bill_for

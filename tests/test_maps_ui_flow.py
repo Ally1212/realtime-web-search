@@ -1,14 +1,39 @@
 import subprocess
 import unittest
+from pathlib import Path
 
 from bs4 import BeautifulSoup
 
 from realtime.google_local_ui import JS
-from realtime.maps_api_ui import JS as MAPS_WORKSPACE_JS
+from realtime.maps_api_ui import JS as MAPS_WORKSPACE_JS, MAPS_MODE, MAPS_WORKSPACE, mount_request_mode
 from realtime.serp_page import PAGE
 
 
 class MapsUIFlowTests(unittest.TestCase):
+    def test_static_maps_mount_can_be_repaired_without_regenerating_other_views(self):
+        frozen = PAGE.replace(MAPS_MODE, '', 1).replace(MAPS_WORKSPACE+'\n', '', 1)
+        self.assertEqual(mount_request_mode(frozen), PAGE)
+        self.assertEqual(mount_request_mode(PAGE), PAGE)
+        page = BeautifulSoup(PAGE, 'html.parser')
+        self.assertEqual(len(page.select('#apiView .quick-modes [data-quick-mode=maps]')), 1)
+        self.assertEqual(len(page.select('#apiView #quickMapsWorkspace')), 1)
+
+    def test_retiring_optional_maps_developer_panel_keeps_results(self):
+        file = Path(__file__).resolve().parents[1]/'realtime/assets/workspace-refinement.js'
+        removal = file.read_text().split('// Maps is a request mode, never a separate screen.\n',1)[1].split('\nfor(const d',1)[0]
+        setup = """
+const assert=require('node:assert/strict');
+const form={};const results={};
+const mapsWorkspaceNodes=[form,results];
+let mapsDeveloperExample=()=>{};
+let developer=null;
+const $=()=>developer;
+"""
+        for setup_optional in ('', 'developer={remove(){}};mapsWorkspaceNodes.push(developer);'):
+            check = 'assert.deepEqual(mapsWorkspaceNodes,[form,results]);'
+            result = subprocess.run(['node'],input=setup+setup_optional+'\n'+removal+'\n'+check,text=True,capture_output=True)
+            self.assertEqual(result.returncode,0,result.stdout+result.stderr)
+
     def test_create_source_opens_maps_without_adding_it_to_batch_tasks(self):
         page = BeautifulSoup(PAGE, 'html.parser')
         card = page.select_one('#taskForm .source-cards #mapsTaskSource')

@@ -30,6 +30,8 @@ ALTER TABLE serp_task_options ADD COLUMN IF NOT EXISTS started boolean NOT NULL 
 def sources(value):
     if not isinstance(value, list) or not value or any(s not in GOOGLE_SOURCES for s in value):
         raise ValueError('至少选择一个有效 Google 来源')
+    if 'google_images' in value:
+        raise ValueError('google_images_retired: Google 图片采集已退役；历史记录仍可读取和导出')
     return list(dict.fromkeys(value))
 
 
@@ -85,6 +87,8 @@ class ConsoleStore(SerpStore):
                 raise ValueError(key + ' 必须是布尔值')
         if 'continuous_sources' in payload:
             sources(payload['continuous_sources'])
+            if 'google_images' in payload['continuous_sources']:
+                raise ValueError('google_images_retired: 图片来源不能加入持续采集')
         for key, choices in (('news_locales', NEWS_LOCALES), ('trends_geos', REGIONS)):
             if key in payload and (not isinstance(payload[key], list) or not payload[key] or any(x not in choices for x in payload[key])):
                 raise ValueError(key + ' 请选择有效地区')
@@ -170,8 +174,8 @@ class ConsoleStore(SerpStore):
         if type(upload) is not bool: raise ValueError('upload_to_whale 必须为布尔值')
         if upload: raise ValueError('旧上传队列已退役，请使用中台实时查询')
         selected = sources(payload.get('sources', ['google_web']))
-        if upload and 'google_images' in selected:
-            raise ValueError('图片任务暂不支持自动平台上传；可保存和导出完整数据')
+        if 'google_images' in selected:
+            raise ValueError('google_images_retired: Google 图片采集已退役；历史记录仍可读取和导出')
         words = payload.get('keywords', [payload.get('query', '')])
         if not isinstance(words, list) or len(words) > 50 or any(not isinstance(x, str) or len(x) > 300 for x in words):
             raise ValueError('每个任务最多 50 个关键词，每条最多 300 字符')
@@ -261,6 +265,8 @@ class ConsoleStore(SerpStore):
             if not row:
                 return None
             state = row['status']
+            if operation in ('start', 'resume') and 'google_images' in row['sources']:
+                raise ValueError('google_images_retired: Google 图片采集已退役；历史记录仍可读取和导出')
             if retry_active_web and state == 'active' and row['sources'] == ['google_web'] and operation in ('start', 'resume'):
                 return dict(campaign_id=cid, status=state, _enqueue=self._active_web_dispatch(db, cid))
             valid = {'start': ('paused', 'stopped', 'failed'), 'resume': ('paused',), 'pause': ('active',), 'stop': ('active', 'paused', 'failed', 'completed')}

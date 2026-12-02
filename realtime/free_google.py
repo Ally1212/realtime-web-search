@@ -1,6 +1,8 @@
 """Google transports with OpenSERP as the production entry point."""
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import os
 import json
 import hashlib
@@ -114,12 +116,16 @@ class GoogleTransport:
 
     def fetch(
         self, provider: str, query: str, page: int, proxy_url: str | None,
-        *, proxy_key: str | None = None, vertical: str = "web",
+        *, proxy_key: str | None = None, vertical: str = "web", collection_stop_at: float | None = None,
     ) -> list[SearchResult]:
         self.local.last_evidence = {}
         self.local.last_serp_response = {}
         try:
-            return self._fetch(provider, query, page, proxy_url, proxy_key=proxy_key, vertical=vertical)
+            budget = getattr(self, 'search_budget', None)
+            with (budget.call('google_web', provider, self.search_budget_owner_ref)
+                  if budget is not None else nullcontext()):
+                return self._fetch(provider, query, page, proxy_url, proxy_key=proxy_key, vertical=vertical,
+                                   collection_stop_at=collection_stop_at)
         except Exception as exc:
             if bool(os.getenv("GOOGLE_SERP_SAVE_HTML")) and isinstance(exc, GoogleBlocked):
                 self.local.last_evidence.setdefault("exception", f"{type(exc).__name__}:{exc.reason}")
@@ -128,10 +134,11 @@ class GoogleTransport:
 
     def _fetch(
         self, provider: str, query: str, page: int, proxy_url: str | None,
-        *, proxy_key: str | None = None, vertical: str = "web",
+        *, proxy_key: str | None = None, vertical: str = "web", collection_stop_at: float | None = None,
     ) -> list[SearchResult]:
         if provider == "openserp":
-            return self.openserp(query, page, proxy_url, proxy_key, vertical=vertical)
+            return self.openserp(query, page, proxy_url, proxy_key, vertical=vertical,
+                                 collection_stop_at=collection_stop_at)
         if provider == "searxng":
             return self.searxng(query, page)
         if provider.startswith("wml"):
@@ -216,8 +223,29 @@ class GoogleTransport:
             return ""
         return ""
 
-    @staticmethod
-    def _google_goto_refresh(url, response):
+    def _resolve_openserp_wrappers(
+        self, urls: list[str], proxy_url: str | None, *, deadline: float, search_deadline: float,
+    ) -> tuple[dict[str, str], int]:
+        if not urls or time.monotonic() >= deadline:
+            return {}, 0
+
+        def resolve(url: str) -> tuple[str, str, bool]:
+            if time.monotonic() >= deadline:
+                return url, "", False
+            with requests.Session() as session:
+                session.trust_env = False
+                destination = self._resolve_google_goto(session, url, proxy_url, deadline=deadline)
+            finished = time.monotonic()
+            if finished >= deadline:
+                return url, "", False
+            return url, destination, bool(destination) and finished > search_deadline
+
+        with ThreadPoolExecutor(max_workers=min(3, len(urls)), thread_name_prefix="serp-goto") as workers:
+            resolutions = list(workers.map(resolve, urls))
+        return ({url: destination for url, destination, _ in resolutions},
+                sum(late for _, _, late in resolutions))
+
+    def _google_goto_refresh(self, url, response):
         """Recognize Google's explicit same-origin waiting page."""
         if (response.status_code != 200
                 or response.headers.get('Content-Type', '').split(';', 1)[0].lower() != 'text/html'):
@@ -235,7 +263,8 @@ class GoogleTransport:
             return None
         target = re.fullmatch(r'\s*(\d{1,2})\s*;\s*url\s*=\s*(.+)\s*',
                               tags[0].get('content', ''), flags=re.I)
-        if not target or not 0 < int(target.group(1)) <= 12:
+        wait_limit = getattr(self, 'google_goto_wait_limit_seconds', 12)
+        if not target or not 0 < int(target.group(1)) <= wait_limit:
             return None
         path = target.group(2).strip()
         if path[:1] in ('"', "'") and path[-1:] == path[0]:
@@ -293,7 +322,7 @@ class GoogleTransport:
 
     def openserp(
         self, query: str, page: int, proxy_url: str | None, proxy_key: str | None,
-        *, vertical: str = "web",
+        *, vertical: str = "web", collection_stop_at: float | None = None,
     ) -> list[SearchResult]:
         self.local.last_serp_response = {}
         self.local.last_private_response_capture = None
@@ -317,6 +346,9 @@ class GoogleTransport:
             "features": "true" if self.serp_features_enabled else "false",
             "extract": 0,
         }
+        strict_locale = getattr(self, 'require_locale_evidence', False)
+        if strict_locale:
+            params['google_realtime'] = 'true'
         if vertical == "images":
             # OpenSERP uses the Google vertical selector. Keep it explicit in
             # the request and persisted metadata so image rows never look like
@@ -325,7 +357,12 @@ class GoogleTransport:
         elif vertical != "web":
             raise GoogleBlocked("openserp_bad_vertical")
         request_url = self.openserp_url + "/google/search?" + urlencode(params)
-        page_deadline = time.monotonic() + self.openserp_request_timeout_seconds
+        request_timeout = self.openserp_request_timeout_seconds
+        if collection_stop_at is not None:
+            request_timeout = min(request_timeout, collection_stop_at - time.time())
+            if request_timeout <= 0:
+                raise GoogleBlocked('search_deadline_exceeded')
+        page_deadline = time.monotonic() + request_timeout
         request_id = str(uuid.uuid4())
         headers = {"Accept": "application/json", "X-Request-ID": request_id}
         if proxy_url:
@@ -339,11 +376,18 @@ class GoogleTransport:
         raw = b""
         payload: object = None
         try:
+            exit_evidence = None
+            if strict_locale:
+                from .google_serp_egress import verify_exit
+                exit_evidence = verify_exit(proxy_url, self.region)
+                request_timeout = page_deadline - time.monotonic()
+                if request_timeout <= 0:
+                    raise GoogleBlocked('google_timeout')
             response = session.get(
                 self.openserp_url + "/google/search",
                 params=params,
                 headers=headers,
-                timeout=self.openserp_request_timeout_seconds,
+                timeout=request_timeout,
             )
             raw = response.content
             recorder = getattr(self, 'raw_response_recorder', None)
@@ -358,6 +402,11 @@ class GoogleTransport:
                 payload = None
             if response.status_code != 200:
                 failure = self._openserp_error(response.status_code, payload)
+                if vertical == 'web' and failure.reason == 'google_http_429':
+                    from .live_collection import retry_after_timestamp
+                    hint = retry_after_timestamp(response.headers.get('Retry-After'), time.time())
+                    if hint is not None:
+                        self.local.last_serp_response = {'web_rate_limit': {'retry_at': hint}}
                 self._openserp_evidence(
                     response, raw,
                     "captcha" if failure.captcha else "timeout" if failure.reason == "google_timeout" else "error",
@@ -394,10 +443,29 @@ class GoogleTransport:
                 or cache_status == "HIT"
             ):
                 raise GoogleBlocked("openserp_invalid_response", 200)
+            locale_evidence = None
+            if strict_locale:
+                from .google_serp_egress import bind_observation
+                from .google_serp_locale import validate_locale
+                bind_observation(payload, exit_evidence)
+                locale_evidence = validate_locale(payload, self.region, self.language, page=page)
             results: dict[str, SearchResult] = {}
             organic_observations = []
+            snapshot = None
+            if vertical == 'web' and getattr(self, 'capture_keyword_observations', False):
+                from .keyword_serp_snapshot import observation
+                snapshot = []
             wrapped_google_results = 0
             resolved_google_results = 0
+            resolved_after_search_deadline = 0
+            parallel_wrappers = strict_locale or (collection_stop_at is not None and bool(proxy_url))
+            redirect_deadline = page_deadline
+            if collection_stop_at is not None and not strict_locale:
+                # Give links from an accepted search their own resolution time.
+                # The caller's cutoff already protects the delivery reserve.
+                resolution_budget = 90 if getattr(self, 'google_goto_wait_limit_seconds', 12) > 12 else 45
+                redirect_deadline = time.monotonic() + min(resolution_budget, collection_stop_at - time.time())
+            organic_rows = []
             for item in rows:
                 if not isinstance(item, dict):
                     continue
@@ -409,10 +477,26 @@ class GoogleTransport:
                 if vertical != "images" and item_type != "organic":
                     continue
                 url = str(item.get("url") or "").strip()
+                parsed_url = urlsplit(url)
+                host = (parsed_url.hostname or "").lower()
+                wrapped = ((host == "google.com" or host.endswith(".google.com"))
+                           and parsed_url.path.rstrip("/") == "/goto")
+                organic_rows.append((item, url, wrapped))
+            resolved_wrappers = {}
+            if parallel_wrappers:
+                wrappers = list(dict.fromkeys(url for _, url, wrapped in organic_rows if wrapped))
+                resolved_wrappers, resolved_after_search_deadline = self._resolve_openserp_wrappers(
+                    wrappers, proxy_url, deadline=redirect_deadline, search_deadline=page_deadline)
+            for item, url, wrapped in organic_rows:
                 title = str(item.get("title") or "").strip()
-                if (urlsplit(url).hostname or "").lower().endswith("google.com") and urlsplit(url).path.rstrip("/") == "/goto":
+                if wrapped:
                     wrapped_google_results += 1
-                    url = self._resolve_google_goto(session, url, proxy_url, deadline=page_deadline)
+                    if not parallel_wrappers and url not in resolved_wrappers:
+                        resolved_wrappers[url] = self._resolve_google_goto(
+                            session, url, proxy_url, deadline=redirect_deadline)
+                        if resolved_wrappers[url] and time.monotonic() > page_deadline:
+                            resolved_after_search_deadline += 1
+                    url = resolved_wrappers.get(url, "")
                     if url:
                         resolved_google_results += 1
                 if vertical == "images":
@@ -424,7 +508,10 @@ class GoogleTransport:
                             image_url, image.get('title') or '', ("google_images",), image,
                         )
                     continue
-                if self._valid_result_url(url):
+                valid = self._valid_result_url(url)
+                if snapshot is not None:
+                    snapshot.append(observation(item, url if valid else None, page))
+                if valid:
                     from .serp_fields import organic_result
                     fields = organic_result(item, url=url, page=page)
                     organic_observations.append(fields)
@@ -432,6 +519,10 @@ class GoogleTransport:
                         results[url] = SearchResult(url, title, ("google_web",), fields)
             from .serp_fields import response_envelope
             self.local.last_serp_response = response_envelope(payload, params, list(results.values()))
+            if locale_evidence is not None:
+                self.local.last_serp_response['locale_observation'] = locale_evidence
+            if snapshot is not None:
+                self.local.last_serp_response['search_observations'] = snapshot
             if vertical == 'web':
                 # URL dedup limits downstream work; observation order and repeated
                 # ranks remain independent facts in the saved response.
@@ -443,6 +534,9 @@ class GoogleTransport:
                     'resolved': resolved_google_results,
                     'saved': len(organic_observations),
                 }
+                if collection_stop_at is not None:
+                    self.local.last_serp_response['upstream_metadata']['organic_link_counts'][
+                        'resolved_after_search_deadline'] = resolved_after_search_deadline
             if vertical == "images":
                 self.local.last_serp_response['source'] = 'google_images'
                 self.local.last_serp_response['search_parameters']['vertical'] = 'images'

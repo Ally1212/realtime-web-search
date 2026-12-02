@@ -325,4 +325,5 @@ class AuditFixTests(unittest.TestCase):
         upper = selection({'country': 'US', 'classification': 'service_error'}, '00000000-0000-0000-0000-000000000001')
         lower = selection({'country': 'us', 'classification': 'service_error'}, '00000000-0000-0000-0000-000000000001')
         self.assertEqual(upper, lower)
-        self.assertEqual(JS.count("-H 'X-SearchFlow-Access-Key: $SEARCHFLOW_ACCESS_KEY'"), 2)
+        self.assertNotIn("X-SearchFlow-Access-Key", JS)
+        self.assertEqual(JS.count("-H 'Authorization: Bearer $SEARCHFLOW_API_KEY'"), 2)

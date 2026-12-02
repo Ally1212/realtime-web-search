@@ -12,6 +12,7 @@ from pathlib import Path
 from urllib.parse import urlencode, urlsplit
 
 from .campaign_store import CampaignStore
+from .search_budget import SearchBudget
 from .config import Config
 from .discovery import GoogleBlocked, SearchDiscovery, SearchResult
 from .fetcher import LiveFetcher, MAX_DOWNLOAD_BYTES, MAX_TEXT_CHARS, normalize_url, relevant_to
@@ -188,6 +189,7 @@ def run_markdown_export(args) -> None:
     for language in languages:
         client = SearchDiscovery(
             timeout=20, proxy_pool=pool, proxy_profile=args.profile, language=language,
+            search_budget=SearchBudget(store), search_budget_owner_ref='markdown-export',
             providers=config.google_free_providers,
             openserp_url=config.openserp_url,
             openserp_request_timeout_seconds=config.openserp_request_timeout_seconds,

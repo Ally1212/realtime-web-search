@@ -10,12 +10,17 @@ class MapsCollectorTests(unittest.TestCase):
         session = Mock()
         session.post.return_value = Mock(status_code=200)
         session.post.return_value.json.return_value = dict(agent_id='agent_maps')
-        client = MapsCollector('https://middle.test', 'private-key', session=session)
+        client = MapsCollector('https://middle.test', 'private-key', session=session,
+                               max_concurrency=100, load=lambda: 70)
         client.register()
         payload = session.post.call_args.kwargs['json']
         self.assertEqual(payload['supported_platforms'], ['google_maps'])
         self.assertEqual(payload['supported_task_types'], ['live_query'])
         self.assertIn('condition:location', payload['declared_capabilities'])
+        self.assertEqual(payload['max_concurrency'], 100)
+        self.assertEqual(payload['current_load'], 70)
+        client.heartbeat(1)
+        self.assertEqual(session.post.call_args.kwargs['json']['current_load'], 70)
         session.post.return_value.json.return_value = [{'status': 'queued'}]
         client.upload_realtime([{'event': 'stable'}])
         self.assertEqual(session.post.call_args.kwargs['headers']['X-Ingest-Class'], 'realtime')

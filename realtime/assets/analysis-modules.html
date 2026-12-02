@@ -1,0 +1,99 @@
+<details id="analysisModules" class="ga-disclosure"><summary>研究工具 · 7 个分析模块</summary>
+  <nav class="gam-nav" aria-label="分析模块">
+<button type="button" class="secondary mini" data-gam-tab="compare" aria-controls="gam-compare" aria-pressed="false">关键词重合</button>
+<button type="button" class="secondary mini" data-gam-tab="pages" aria-controls="gam-pages" aria-pressed="false">网站内容覆盖</button>
+<button type="button" class="secondary mini" data-gam-tab="publishers" aria-controls="gam-publishers" aria-pressed="false">新闻来源线索</button>
+<button type="button" class="secondary mini" data-gam-tab="interest" aria-controls="gam-interest" aria-pressed="false">热度时段对比</button>
+<button type="button" class="secondary mini" data-gam-tab="local-market" aria-controls="gam-local-market" aria-pressed="false">本地商家筛选</button>
+<button type="button" class="secondary mini" data-gam-tab="image-sources" aria-controls="gam-image-sources" aria-pressed="false">图片素材溯源</button>
+<button type="button" class="secondary mini" data-gam-tab="coverage" aria-controls="gam-coverage" aria-pressed="false">查询缺口清单</button>
+  </nav>
+    <section id="gam-compare" hidden class="gam-panel" aria-labelledby="gam-compare-title">
+      <header><h2 id="gam-compare-title">关键词重合</h2><p>比较两个查询保存过的链接，判断哪些资料可以复用、哪些值得单独看。</p></header>
+  <form class="gam-form" data-kind="web">
+    <label>相似查询<input name="q" minlength="2" maxlength="300" required value="battery"></label>
+    <label>时间<select name="days"><option value="90">近 90 天</option><option value="30">近 30 天</option><option value="7">近 7 天</option></select></label>
+    <label>采集地区<select name="country"><option value="">全部</option><option value="us" selected>美国</option><option value="sg">新加坡</option><option value="gb">英国</option><option value="jp">日本</option><option value="tw">台湾</option><option value="hk">香港</option></select></label>
+    <label>语言<select name="language"><option value="">全部</option><option value="en" selected>英语</option><option value="zh">中文</option></select></label>
+    <button type="submit">读取历史</button>
+  </form><p class="gam-status fine" role="status"></p>
+  <div class="gam-results" hidden>
+      <div class="query-picker">
+        <label>查询 A<select id="gam-query-a"></select></label>
+        <label>查询 B<select id="gam-query-b"></select></label>
+      </div>
+      <div id="gam-comparison"></div>
+    </div></section>
+    <section id="gam-pages" hidden class="gam-panel" aria-labelledby="gam-pages-title">
+      <header><h2 id="gam-pages-title">网站内容覆盖</h2><p>从域名反查它在哪些查询里出现，再看 Google 展示了哪些页面。</p></header>
+  <form class="gam-form" data-kind="web">
+    <label>网站覆盖的查询范围<input name="q" minlength="2" maxlength="300" required value="battery"></label>
+    <label>时间<select name="days"><option value="90">近 90 天</option><option value="30">近 30 天</option><option value="7">近 7 天</option></select></label>
+    <label>采集地区<select name="country"><option value="">全部</option><option value="us" selected>美国</option><option value="sg">新加坡</option><option value="gb">英国</option><option value="jp">日本</option><option value="tw">台湾</option><option value="hk">香港</option></select></label>
+    <label>语言<select name="language"><option value="">全部</option><option value="en" selected>英语</option><option value="zh">中文</option></select></label>
+    <button type="submit">读取历史</button>
+  </form><p class="gam-status fine" role="status"></p>
+  <div class="gam-results" hidden>
+      <label class="narrow">选择网站<select id="gam-host"></select></label>
+      <div id="gam-website"></div>
+    </div></section>
+    <section id="gam-publishers" hidden class="gam-panel" aria-labelledby="gam-publishers-title">
+      <header><h2 id="gam-publishers-title">新闻来源线索</h2><p>按已保存文本去重，快速找到常见发布者和对应报道。</p></header>
+  <form class="gam-form" data-kind="news">
+    <label>新闻查询（精确匹配）<input name="q" minlength="2" maxlength="300" required value="sodium ion battery research"></label>
+    <label>时间<select name="days"><option value="90">近 90 天</option><option value="30">近 30 天</option><option value="7">近 7 天</option></select></label>
+    <label>采集地区<select name="country"><option value="">全部</option><option value="us">美国</option><option value="sg">新加坡</option><option value="gb">英国</option><option value="jp">日本</option><option value="tw">台湾</option><option value="hk">香港</option></select></label>
+    <label>语言<select name="language"><option value="">全部</option><option value="en">英语</option><option value="zh">中文</option></select></label>
+    <button type="submit">读取历史</button>
+  </form><p class="gam-status fine" role="status"></p>
+  <div class="gam-results" hidden>
+      <div id="gam-news"></div>
+    </div></section>
+    <section id="gam-interest" hidden class="gam-panel" aria-labelledby="gam-interest-title">
+      <header><h2 id="gam-interest-title">热度时段对比</h2><p>同一份 Google Trends 曲线，按不同时间尺度比较，判断近期变化是否持续。</p></header>
+      <label class="narrow">热度快照<select id="gam-interest-sample"></select></label>
+      <label class="narrow">相邻时段长度<select id="gam-interest-days"><option value="7">各 7 个完整日</option><option value="14" selected>各 14 个完整日</option><option value="28">各 28 个完整日</option></select></label>
+      <p class="fine"><button type="button" class="secondary mini" id="gam-use-trends">读取本浏览器最近的热度结果</button> <span id="gam-trends-status" role="status"></span></p>
+      <div id="gam-interest-result"></div>
+    </section>
+    <section id="gam-local-market" hidden class="gam-panel" aria-labelledby="gam-market-title">
+      <header><h2 id="gam-market-title">本地商家筛选</h2><p>按类别、评价数量和距离缩小名单，找到值得进一步核对的商家。</p></header>
+      <div class="module-filters">
+        <label>保存的搜索<select id="gam-market-sample"></select></label>
+        <label>商家类别<select id="gam-market-category"></select></label>
+        <label>筛选标准<select id="gam-market-filter"><option value="all">全部</option><option value="reviewed" selected>≥ 4.5 分且至少 100 条评价</option><option value="website">已保存商家网站</option></select></label>
+        <label>排序<select id="gam-market-sort"><option value="distance">距离从近到远</option><option value="reviews">评价数从多到少</option></select></label>
+      </div>
+      <p class="fine"><button type="button" class="secondary mini" id="gam-use-maps">读取本浏览器最近的地图结果</button> <span id="gam-maps-status" role="status"></span></p><div id="gam-market-result"></div>
+    </section>
+    <section id="gam-image-sources" hidden class="gam-panel" aria-labelledby="gam-images-title">
+      <header><h2 id="gam-images-title">图片素材溯源</h2><p>按尺寸筛选后回到出处，发现同一个来源页是否提供了多张候选图。</p></header>
+  <form class="gam-form" data-kind="images">
+    <label>图片查询<input name="q" minlength="2" maxlength="300" required value="electric vehicles costs Japan"></label>
+    <label>时间<select name="days"><option value="90">近 90 天</option><option value="30">近 30 天</option><option value="7">近 7 天</option></select></label>
+    <label>采集地区<select name="country"><option value="">全部</option><option value="us">美国</option><option value="sg">新加坡</option><option value="gb">英国</option><option value="jp">日本</option><option value="tw">台湾</option><option value="hk">香港</option></select></label>
+    <label>语言<select name="language"><option value="">全部</option><option value="en">英语</option><option value="zh">中文</option></select></label>
+    <button type="submit">读取历史</button>
+  </form><p class="gam-status fine" role="status"></p>
+  <div class="gam-results" hidden>
+      <div class="query-picker">
+        <label>保存的图片搜索<select id="gam-image-sample"></select></label>
+        <label>最小宽度<select id="gam-image-width"><option value="0">不限</option><option value="1200" selected>至少 1200 像素</option><option value="2000">至少 2000 像素</option></select></label>
+      </div>
+      <div id="gam-image-result"></div>
+    </div></section>
+    <section id="gam-coverage" hidden class="gam-panel" aria-labelledby="gam-coverage-title">
+      <header><h2 id="gam-coverage-title">查询缺口清单</h2><p>看哪些查询最新一次没有结果，区分曾经有结果和已存记录里始终没有结果。</p></header>
+  <form class="gam-form" data-kind="coverage">
+    <label>查询缺口范围<input name="q" minlength="2" maxlength="300" required value="battery"></label>
+    <label>时间<select name="days"><option value="90">近 90 天</option><option value="30">近 30 天</option><option value="7">近 7 天</option></select></label>
+    <label>采集地区<select name="country"><option value="">全部</option><option value="us" selected>美国</option><option value="sg">新加坡</option><option value="gb">英国</option><option value="jp">日本</option><option value="tw">台湾</option><option value="hk">香港</option></select></label>
+    <label>语言<select name="language"><option value="">全部</option><option value="en" selected>英语</option><option value="zh">中文</option></select></label>
+    <button type="submit">读取历史</button>
+  </form><p class="gam-status fine" role="status"></p>
+  <div class="gam-results" hidden>
+      <label class="narrow">缺口类型<select id="gam-coverage-filter"><option value="all">全部缺口</option><option value="previous">曾有结果</option><option value="no-result">历史未见结果</option></select></label>
+      <div id="gam-coverage-result"></div>
+    </div></section>
+
+</details>

@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 import time
 from datetime import datetime
 from urllib.parse import quote, urlencode
@@ -107,20 +108,22 @@ class MiddlePlatformClient:
         self.dataset_id = _identifier(dataset_id)
         self._session = session or requests.Session()
         self._next_request_at = 0.0
+        self._request_lock = threading.Lock()
 
     def _request(self, method, path, *, payload=None, idem=None):
-        delay = getattr(self, '_next_request_at', 0.0) - time.monotonic()
-        if delay > 0:
-            time.sleep(delay)
-        self._next_request_at = time.monotonic() + 2.1
         headers = {'Authorization': 'Bearer ' + self._key, 'Accept': 'application/json'}
         if payload is not None:
             headers['Content-Type'] = 'application/json'
         if idem is not None:
             headers['Idempotency-Key'] = idem
         try:
-            response = self._session.request(method, self.base_url + path, headers=headers,
-                                             json=payload, timeout=20, allow_redirects=False)
+            with self._request_lock:
+                delay = self._next_request_at - time.monotonic()
+                if delay > 0:
+                    time.sleep(delay)
+                self._next_request_at = time.monotonic() + 2.1
+                response = self._session.request(method, self.base_url + path, headers=headers,
+                                                 json=payload, timeout=20, allow_redirects=False)
         except requests.RequestException:
             raise ProductError('middle_transport_unknown',
                                '中台暂未响应；重试提交必须沿用原幂等编号', 503) from None
@@ -132,6 +135,14 @@ class MiddlePlatformClient:
             409: ('middle_not_ready', '中台结果尚未准备完成或幂等参数冲突', 409),
             429: ('middle_rate_limited', '中台请求频率或并发已达上限', 429),
         }
+        if response.status_code == 429 and self.source_platform == 'google_maps':
+            try:
+                detail = response.json()
+            except ValueError:
+                detail = None
+            if isinstance(detail, dict) and detail.get('code') == 'quota_exceeded':
+                raise ProductError('middle_daily_quota_exceeded',
+                                   '中台 Maps 当日条目额度不足，请调整额度或等下一配额日再提交', 429)
         if response.status_code in failures:
             code, message, status = failures[response.status_code]
             raise ProductError(code, message, status)
@@ -149,7 +160,8 @@ class MiddlePlatformClient:
         try:
             live, runs = data['live_query'], data['runs']
             if (not isinstance(live, dict) or not isinstance(runs, list)
-                    or live['status'] not in STATUSES or live['dataset_id'] != self.dataset_id
+                    or live['status'] not in STATUSES
+                    or ('dataset_id' in live and live['dataset_id'] != self.dataset_id)
                     or live['resource_kind'] != 'content'):
                 raise ValueError()
             live_id = _identifier(live['id'])
@@ -293,6 +305,42 @@ class MapsMiddlePlatformClient(MiddlePlatformClient):
     def __init__(self, base_url, consumer_key, *, session=None):
         super().__init__(base_url, consumer_key, dataset_id='google_maps_raw', session=session)
 
+    def read_place_versions(self, items):
+        from .middle_maps_contract import verify_snapshot
+        if not isinstance(items, list) or len(items) > 100:
+            raise ProductError('invalid_parameter', '地图固定版本批次最多100条')
+        if not items:
+            return []
+        identities = [dict(document_id=_identifier(item['document_id']),
+                           version_id=_identifier(item['version_id'])) for item in items]
+        if len({(item['document_id'], item['version_id']) for item in identities}) != len(items):
+            raise ProductError('invalid_parameter', '地图固定版本批次包含重复身份')
+        response = self._request('POST', '/v1/versions/batch-get', payload={'items': identities})
+        versions = response.get('versions')
+        if not isinstance(versions, list) or len(versions) != len(items):
+            raise ProductError('middle_invalid_response', '中台固定版本批次数量不匹配', 503)
+        payloads = []
+        for item, identity, row in zip(items, identities, versions, strict=True):
+            if not isinstance(row, dict):
+                raise ProductError('middle_invalid_response', '中台固定版本批次格式无效', 503)
+            error = row.get('error')
+            if error:
+                if isinstance(error, dict) and error.get('code') == 'not_found':
+                    raise ProductError('middle_snapshot_unavailable', '本次查询固定版本尚不可读', 503)
+                raise ProductError('middle_snapshot_mismatch', '本次查询固定版本读取被拒绝', 502)
+            version = row.get('version')
+            if (not isinstance(version, dict)
+                    or any(row.get(key) != value or version.get(key) != value
+                           for key, value in identity.items())
+                    or not isinstance(row.get('platform_payload'), dict)):
+                raise ProductError('middle_snapshot_mismatch', '中台固定版本批次身份或载荷不一致', 502)
+            payloads.append(verify_snapshot(
+                dict(version_id=version['version_id'], payload_hash=version.get('raw_payload_hash'),
+                     platform_payload=row['platform_payload']),
+                version_id=identity['version_id'], expected_payload=item['expected_payload'],
+                expected_hash=item['expected_hash']))
+        return payloads
+
     def create(self, account_id, payload, idempotency_key):
         from .middle_maps_contract import maps_request
         from .google_local_jobs import parameters
@@ -346,9 +394,15 @@ class SearchMiddlePlatformClient(MiddlePlatformClient):
         self.source_platform = SOURCE_PLATFORMS[source]
         super().__init__(base_url, consumer_key, dataset_id=dataset_id, session=session)
 
-    def create(self, account_id, payload, idempotency_key):
+    def create(self, account_id, payload, idempotency_key, *, website_web=False):
         if payload.get('source', 'google_web') != self.source:
             raise ProductError('middle_source_mismatch', '请求来源与中台运行器不一致', 409)
+        if self.source == 'google_images':
+            from .image_collection_config import require_image_collection
+            require_image_collection()
         request = search_request(payload, dataset_id=self.dataset_id)
+        if website_web and self.source == 'google_web':
+            from .live_collection import WEBSITE_WEB_MIN_LIVE_SECONDS
+            request['deadline_seconds'] = max(request['deadline_seconds'], WEBSITE_WEB_MIN_LIVE_SECONDS)
         return self._live(self._request('POST', '/v1/live-queries', payload=request,
             idem=upstream_idempotency_key(account_id, idempotency_key)), expected_request=request)

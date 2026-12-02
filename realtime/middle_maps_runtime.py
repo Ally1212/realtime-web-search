@@ -3,16 +3,19 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import json
 from .middle_maps_contract import (
-    CAPABILITIES, MAPS_MESSAGE_BUDGET, task_parameters, query_snapshot, snapshot_message, snapshot_places,
+    CAPABILITIES, MAPS_MESSAGE_BUDGET, bound_maps_parameters, place_delivery, task_parameters, query_snapshot,
+    snapshot_message, snapshot_place, snapshot_places,
 )
+from .middle_maps_collector import persist_places
 from .middle_ingest import receipt_query, processing_receipts
 from .product import ProductError
 
 
 class MapsPhases:
     """save(job,state) must commit before returning; caller owns job/leader locks."""
-    def __init__(self, *, middle, collector, save, search):
+    def __init__(self, *, middle, collector, save, search, manage_agent=True):
         self.middle, self.collector, self.save, self.search = middle, collector, save, search
+        self.manage_agent = manage_agent
 
     def task_heartbeat(self, task_id):
         control = self.collector.post(
@@ -22,15 +25,18 @@ class MapsPhases:
             raise ProductError("middle_controlled", "地图任务已由中台停止", 409)
         return control
 
-    def advance(self, job, saved_state):
+    def advance(self, job, saved_state, *, prepare_only=False):
         state = deepcopy(saved_state or {})
         if not state.get('middle_query_id'):
-            self.collector.register()
+            if self.manage_agent:
+                self.collector.register()
             state.update(self.middle.create(str(job['account_id']), job['parameters'], job['idempotency_key']))
             self.save(job, state)
             return None
-        self.collector.heartbeat(1)
-        status = self.middle.status_for_request(state['middle_query_id'], job['parameters'])
+        if self.manage_agent:
+            self.collector.heartbeat(1)
+        expected_parameters = bound_maps_parameters(job['parameters'], state)
+        status = self.middle.status_for_request(state['middle_query_id'], expected_parameters)
         if status['platform_status'] in ('failed', 'canceled'):
             raise ProductError(state.get('collection_error') or 'middle_maps_failed', '中台地图查询已失败或取消', 502)
         if not state.get('task'):
@@ -44,9 +50,11 @@ class MapsPhases:
                 self.direct.accept(task)
                 return None
             task_parameters(task, query_id=state['middle_query_id'],
-                            task_id=state['platform_task_ids'][0], expected_parameters=job['parameters'])
+                            task_id=state['platform_task_ids'][0], expected_parameters=expected_parameters)
             state['task'] = task
             self.save(job, state)
+        if prepare_only:
+            return None
         task_id = state['platform_task_ids'][0]
         if state.get('collection_error'):
             # Persisted before notifying the platform: unknown fail responses
@@ -54,9 +62,9 @@ class MapsPhases:
             self.collector.post('/v1/collection/tasks/' + task_id + '/fail', dict(
                 agent_id=self.collector.agent_id, message=state['collection_error'], cursor='', retry=False))
             raise ProductError(state['collection_error'], '地图采集失败，未写入零结果快照', 502)
-        if not state.get('message'):
+        if 'messages' not in state and not state.get('message'):
             parameters = task_parameters(state['task'], query_id=state['middle_query_id'],
-                                         task_id=task_id, expected_parameters=job['parameters'])
+                                         task_id=task_id, expected_parameters=expected_parameters)
             self.task_heartbeat(task_id)
             if not parameters.get('location'):
                 from .maps_location import location_text, resolve
@@ -90,20 +98,90 @@ class MapsPhases:
                 payload = query_snapshot(job_id=job['id'], query_id=state['middle_query_id'], task_id=task_id,
                                          parameters=parameters, result=result,
                                          observed_at=datetime.now(timezone.utc).isoformat())
+                if state.get('location_resolution'):
+                    payload['location_resolution'] = state['location_resolution']
+                payload['original_request'] = state['task']['payload']
+                state['maps_context'], state['messages'] = place_delivery(payload)
             except ProductError as exc:
                 if not exc.code.startswith('maps_'):
                     raise
                 state.update(collection_error=exc.code, stage='collection_failed')
                 self.save(job, state)
                 return None
-            if state.get('location_resolution'):
-                payload['location_resolution'] = state['location_resolution']
-                payload['original_request'] = state['task']['payload']
-            state['message'] = snapshot_message(job_id=job['id'], task_id=task_id, payload=payload)
             state['stage'] = 'ingest_pending'
             self.save(job, state)
         if status['platform_status'] not in ('succeeded', 'partial'):
             self.task_heartbeat(task_id)
+        if 'messages' in state:
+            return self.advance_places(job, state, task_id, status['platform_status'])
+        return self.advance_snapshot(job, state, task_id, status['platform_status'])
+
+    def advance_places(self, job, state, task_id, status):
+        messages = state['messages']
+        if 'receipts' not in state:
+            receipts = persist_places(self.collector, messages)
+            if receipts is None:
+                return None
+            state.update(receipts=receipts, stage='completion_pending')
+            self.save(job, state)
+        receipts = state['receipts']
+        ids = [r['document_id'] for r in receipts]
+        if status not in ('succeeded', 'partial'):
+            from .middle_live_runtime import collection_result
+            try:
+                self.collector.post('/v1/collection/tasks/' + task_id + '/complete', dict(
+                    agent_id=self.collector.agent_id, collected_count=len(messages),
+                    ingested_count=sum(r['status'] == 'accepted' for r in receipts),
+                    duplicate_count=sum(r['status'] == 'duplicate' for r in receipts),
+                    result=collection_result(state, ids)))
+            except ProductError as exc:
+                if getattr(exc, 'whale_code', '') != 'live_results_pending':
+                    raise
+            return None
+
+        query_id = state['middle_query_id']
+        remaining = set(ids)
+        cursor = None
+        seen_cursors = set()
+        while True:
+            page = self.middle.results_page(query_id, cursor=cursor, limit=100)
+            returned = [item['document'].get('id', item['document'].get('ID')) for item in page['items']]
+            if len(set(returned)) != len(returned) or not remaining.issuperset(returned):
+                raise ProductError('middle_snapshot_mismatch', '地图实时查询出现额外或重复文档', 502)
+            remaining.difference_update(returned)
+            cursor = page.get('next_cursor')
+            if not cursor:
+                break
+            if cursor in seen_cursors or not returned:
+                raise ProductError('middle_snapshot_mismatch', '地图实时查询分页异常', 502)
+            seen_cursors.add(cursor)
+        if remaining:
+            raise ProductError('middle_snapshot_mismatch', '地图实时查询缺少回执对应的地点文档', 502)
+
+        verified = state.get('verified_place_count', 0)
+        if (len(receipts) != len(messages) or len(set(ids)) != len(ids)
+                or type(verified) is not int or not 0 <= verified <= len(messages)):
+            raise ProductError('middle_snapshot_mismatch', '地图固定版本回执或校验进度不一致', 502)
+        places = [snapshot_place(m['content']['platform_payload']) for m in messages[:verified]]
+        for offset in range(verified, len(messages), 25):
+            batch = [dict(document_id=receipt['document_id'], version_id=receipt['version_id'],
+                          expected_payload=message['content']['platform_payload'],
+                          expected_hash=message['source']['payload_hash'])
+                     for message, receipt in zip(messages[offset:offset + 25],
+                                                 receipts[offset:offset + 25], strict=True)]
+            payloads = self.middle.read_place_versions(batch)
+            if len(payloads) != len(batch):
+                raise ProductError('middle_snapshot_mismatch', '地图固定版本批次缺少商家', 502)
+            places.extend(snapshot_place(payload) for payload in payloads)
+            state['verified_place_count'] = len(places)
+            self.save(job, state)
+        state.update(stage='readback_verified', readback_verified=True, verified_place_count=len(places))
+        self.save(job, state)
+        return dict(payload=dict(state['maps_context'], places=places), receipts=receipts,
+                    middle_query_id=query_id, middle_verified=True)
+
+    def advance_snapshot(self, job, state, task_id, status):
+        """Finish previously saved query documents using their original event identity."""
         message = state['message']
         row = dict(payload=message, dataset_id=message['dataset_id'], record_key=message['source']['source_record_key'])
         if not state.get('receipt'):
@@ -145,7 +223,7 @@ class MapsPhases:
             state['receipt'] = receipt
             self.save(job, state)
         receipt = state['receipt']
-        if status['platform_status'] not in ('succeeded', 'partial'):
+        if status not in ('succeeded', 'partial'):
             from .middle_live_runtime import collection_result
             self.collector.post('/v1/collection/tasks/' + task_id + '/complete', dict(
                 agent_id=self.collector.agent_id, collected_count=1,
@@ -165,16 +243,16 @@ class MapsPhases:
         return dict(payload=payload, receipt=receipt, middle_query_id=state['middle_query_id'], middle_verified=True)
 
 
-def process_middle_pending(base, phases, *, limit=1):
+def process_middle_pending(base, phases, *, limit=1, rows=None, prepare_only=False):
     """Called by the single Maps leader. Existing completed snapshots stay readable."""
     from .google_local_jobs import LocalJobStore
     from .google_data import digest
     store = LocalJobStore(base)
-    with base.connect() as db:
-        # Resume running tasks before admitting queued tasks. No local fallback.
-        rows = db.execute("SELECT * FROM sf_google_local_jobs WHERE status='running' ORDER BY created_at LIMIT %s", (limit,)).fetchall()
-        if not rows:
-            rows = db.execute("UPDATE sf_google_local_jobs SET status='running',started_at=now() WHERE id IN (SELECT id FROM sf_google_local_jobs WHERE status='queued' ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT %s) RETURNING *", (limit,)).fetchall()
+    if rows is None:
+        with base.connect() as db:
+            rows = db.execute("SELECT * FROM sf_google_local_jobs WHERE status='running' ORDER BY created_at LIMIT %s", (limit,)).fetchall()
+            if not rows:
+                rows = db.execute("UPDATE sf_google_local_jobs SET status='running',started_at=now() WHERE id IN (SELECT id FROM sf_google_local_jobs WHERE status='queued' ORDER BY created_at FOR UPDATE SKIP LOCKED LIMIT %s) RETURNING *", (limit,)).fetchall()
     for job in rows:
         try:
             retry_at = (job.get('middle_state') or {}).get('retry_not_before')
@@ -191,7 +269,8 @@ def process_middle_pending(base, phases, *, limit=1):
                     phases.middle.cancel(state['middle_query_id'])
                 store.finish(job, error='middle_maps_deadline_exceeded')
                 continue
-            outcome = phases.advance(job, job.get('middle_state'))
+            options = {'prepare_only': True} if prepare_only else {}
+            outcome = phases.advance(job, job.get('middle_state'), **options)
             if outcome is None:
                 continue
             payload = outcome['payload']
@@ -201,7 +280,8 @@ def process_middle_pending(base, phases, *, limit=1):
                 search_area={k:payload['query_conditions'][k] for k in ('location','radius_m')} if payload.get('query_conditions') else None,
                 places=snapshot_places(payload), coverage=payload.get('collection_coverage'), provider=payload['provider']['name'],
                 provider_version=payload['provider']['version'], ordering=payload['ordering'],
-                middle_verified=True, notice='已从中台固定版本快照读取并校验。',
+                middle_verified=True, notice='已核验中台查询为空。' if outcome.get('receipts') == []
+                else '已从中台固定版本快照读取并校验。',
                 provider_request_id=outcome['middle_query_id'], response_hash=digest(payload),
                 field_mask=payload.get('schema_version','searchflow-maps-query-1'), sku='middle_maps_snapshot'))
         except ProductError as exc:

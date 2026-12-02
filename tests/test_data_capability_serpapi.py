@@ -58,7 +58,7 @@ def http_result(value=None, status=200, headers=None):
 
 
 def adapter(transport=None, **kwargs):
-    options = dict(credential=CREDENTIAL, enabled=True, retain_raw=True, billing_unit='fixture-search',
+    options = dict(credential=CREDENTIAL, enabled=True, retain_raw=True, billing_unit='fixture-search',call_cost_ceiling='0.15',
                    bill_for=lambda status, payload: SourceBill('0.1', 'USD', 'fixture-search', 'fixture-independent-bill'),
                    transport=transport or (lambda params, deadline: http_result()), clock=lambda: NOW)
     options.update(kwargs)
@@ -284,6 +284,29 @@ class SerpAPIExecutorTests(unittest.TestCase):
             db.execute('DELETE FROM sf_capability_executor_scopes WHERE scope=%s',(self.tenant,))
         store_fixture.CapabilityStoreTests.tearDown(self)
 
+    def test_single_attempt_cannot_bypass_shared_budget_or_a_missing_call_ceiling(self):
+        calls=[]
+        source=adapter(lambda params,deadline:calls.append(params),clock=lambda:self.now)
+        grant=self.grants['trends_history']
+        grant.update(provider='serpapi',billing_unit='fixture-search',validate_parameters=source.validate_parameters)
+        executor=CapabilityExecutor(self.data,lambda tenant,capability:self.grants[capability],
+            capability='trends_history',provider='serpapi',scope=self.tenant,execute=source,interval_seconds=0,
+            response_store=capture_store(self))
+        executor.initialize()
+        for mode in ('disabled','ceiling'):
+            with self.subTest(mode=mode):
+                executor.search_budget.configure(daily_limit='50',daily_fixed_cost='0',
+                    approval_ref='fixture:single-attempt-policy',enabled=mode!='disabled')
+                if mode=='ceiling':source.call_ceiling=None
+                job=self.data.create(self.tenant,parameters(),'single-attempt-'+mode,grant,'0.5','USD')
+                self.assertTrue(executor.run_once())
+                row=self.data.get(self.tenant,job['id'])
+                self.assertEqual((row['status'],row['actual_cost']),('failed','0'))
+                self.assertEqual(row['error_code'],'search_budget_disabled' if mode=='disabled' else 'source_call_journal_unavailable')
+                with self.data.connect() as db:
+                    self.assertIsNone(db.execute('SELECT 1 FROM sf_search_budget_calls WHERE owner_ref=%s',(job['id'],)).fetchone())
+        self.assertEqual(calls,[])
+
     def test_provider_shape_through_executor_store_and_export_without_upstream(self):
         from realtime.data_capability_export import build_bundle,verify_bundle
         grants=self.grants
@@ -310,6 +333,24 @@ class SerpAPIExecutorTests(unittest.TestCase):
         verified=verify_bundle(bundle['files']['bundle.zip'],expected_payload_hash=observation['payload_hash'],
                                expected_observation_id=observation['observation_id'],expected_snapshot_hash=observation['snapshot_hash'])
         self.assertEqual(verified['observation_id'],observation['observation_id'])
+
+    def test_single_attempt_without_raw_retention_still_reserves_and_reconciles_global_cost(self):
+        source=adapter(retain_raw=False,clock=lambda:self.now)
+        grant=self.grants['trends_history']
+        grant.update(provider='serpapi',billing_unit='fixture-search',validate_parameters=source.validate_parameters)
+        executor=CapabilityExecutor(self.data,lambda tenant,capability:self.grants[capability],
+            capability='trends_history',provider='serpapi',scope=self.tenant,execute=source,interval_seconds=0)
+        executor.initialize()
+        job=self.data.create(self.tenant,parameters(),'single-no-raw',grant,'0.5','USD')
+        self.assertTrue(executor.run_once())
+        row=self.data.get(self.tenant,job['id'])
+        self.assertEqual((row['status'],row['actual_cost']),('partial','0.1'))
+        facts=self.data.job_data(self.tenant,job['id'],grant)['observation']['payload']
+        self.assertIsNone(facts['raw']['payload'])
+        with self.data.connect() as db:
+            charge=db.execute('SELECT maximum_cost,actual_cost FROM sf_search_budget_calls WHERE owner_ref=%s',(job['id'],)).fetchone()
+        self.assertEqual(str(charge['maximum_cost']),'0.15')
+        self.assertEqual(str(charge['actual_cost']),'0.1')
 
     def test_confirmed_paid_error_retains_bill_and_currency_conflict_holds_reservation(self):
         grant=self.grants['trends_history']

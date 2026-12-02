@@ -27,7 +27,7 @@ class MapsMiddleContractTests(unittest.TestCase):
         request = maps_request(self.parameters())
         self.assertNotIn('source_options', request)
         self.assertEqual(request['conditions'][0]['value'], dict(lat=1.29027, lng=103.851959, radius_m=5000))
-        self.assertEqual(request['max_items'], 1)
+        self.assertEqual(request['max_items'], 21)
 
     def test_nearby(self):
         p = self.parameters()
@@ -186,7 +186,7 @@ class MapsClientTests(unittest.TestCase):
 class MapsClaimTests(unittest.TestCase):
     def test_claim_preserves_conditions_and_rejects_other_jobs(self):
         from copy import deepcopy
-        from realtime.middle_maps_contract import task_parameters
+        from realtime.middle_maps_contract import bound_maps_parameters, task_parameters
         from realtime.google_local_jobs import parameters
         p = dict(mode='nearby', included_type='cafe', city='London', region='GB', language='zh', radius_m=1000)
         request = maps_request(parameters(p))
@@ -196,8 +196,12 @@ class MapsClaimTests(unittest.TestCase):
         result = task_parameters(task, query_id='lq_abc', task_id='ctask_abc', expected_parameters=p)
         self.assertEqual(result['location'], dict(lat=51.5074, lng=-0.1278))
         self.assertEqual(result['included_type'], 'cafe')
-        self.assertNotIn('max_places', result)
-        explicit = task_parameters(task, query_id='lq_abc', task_id='ctask_abc',
+        self.assertEqual(result['max_places'], 21)
+        legacy_parameters = bound_maps_parameters(p, {'platform_max_items': 1})
+        legacy_task = dict(task, payload=dict(task['payload'], max_items=1))
+        self.assertEqual(task_parameters(legacy_task, query_id='lq_abc', task_id='ctask_abc',
+                                         expected_parameters=legacy_parameters)['max_places'], 1)
+        explicit = task_parameters(legacy_task, query_id='lq_abc', task_id='ctask_abc',
                                    expected_parameters=dict(p, max_places=1))
         self.assertEqual(explicit['max_places'], 1)
         self.assertEqual(result['radius_m'], 1000)
@@ -218,13 +222,14 @@ class MapsSnapshotTests(unittest.TestCase):
         import json
         from realtime.maps_provider import normalize, prepare
         from realtime.middle_maps_contract import (
-            MAPS_MESSAGE_BUDGET, query_snapshot, snapshot_message, snapshot_places,
+            MAPS_MESSAGE_BUDGET, place_delivery, query_snapshot, snapshot_message, snapshot_place,
+            snapshot_places,
         )
         from realtime.google_local_jobs import parameters
 
         p = prepare(parameters(dict(query='coffee', city='Singapore', max_places=100)))
         raw = [dict(title='Cafe', data_id='id:1', latitude=1.29027, longitude=103.851959,
-                    source_detail='x' * 540_000)]
+                    source_detail='x' * 950_000)]
         places = normalize(raw, p)
         job_id = '00000000-0000-0000-0000-000000000001'
         task_id = 'ctask_large'
@@ -241,6 +246,21 @@ class MapsSnapshotTests(unittest.TestCase):
         self.assertEqual(message['source']['payload_hash'], 'sha256:' + digest(payload))
         with self.assertRaises(ProductError):
             snapshot_places(dict(payload, source_response_hash='0' * 64))
+
+        _, [first] = place_delivery(snapshot)
+        _, [another] = place_delivery(dict(snapshot, job_id='00000000-0000-0000-0000-000000000002',
+                                          live_query_id='lq_another', collection_task_id='ctask_another'))
+        self.assertEqual(first['content']['external_content_id'], another['content']['external_content_id'])
+        self.assertNotEqual(first['source']['source_record_key'], another['source']['source_record_key'])
+        self.assertNotEqual(first['source']['payload_hash'], another['source']['payload_hash'])
+        self.assertNotEqual(first['content']['body_text'], another['content']['body_text'])
+        self.assertEqual(first['content']['body_format'], 'plain')
+        self.assertIn(snapshot['observed_at'], first['content']['body_text'])
+        self.assertEqual(place_delivery(snapshot)[1], [first])
+        self.assertLess(len(json.dumps([first]).encode()), MAPS_MESSAGE_BUDGET)
+        fixed_place = first['content']['platform_payload']
+        self.assertEqual(first['source']['payload_hash'], 'sha256:' + digest(fixed_place))
+        self.assertEqual(snapshot_place(fixed_place), places[0])
 
     def test_zero_result_preserves_raw_and_query(self):
         from realtime.middle_maps_contract import query_snapshot

@@ -18,7 +18,7 @@ class MapsContractTests(unittest.TestCase):
     def test_every_maps_path_parameter_and_download_format_is_documented(self):
         doc=data_openapi()
         paths={p:o for p,o in doc['paths'].items() if p.startswith('/v1/google/local/')}
-        self.assertEqual(len(paths),5)
+        self.assertEqual(len(paths),4)
         for path,operations in paths.items():
             for operation in operations.values():
                 if '{id}' in path:

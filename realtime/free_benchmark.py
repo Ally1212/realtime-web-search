@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from .config import Config
+from .campaign_store import CampaignStore
+from .search_budget import SearchBudget
 from .discovery import GoogleBlocked, SearchDiscovery, SearchResult
 from .fetcher import LiveFetcher, normalize_url, relevant_to
 from .proxy_pool import ProxyPool
@@ -103,6 +105,8 @@ def run_free_benchmark(args) -> None:
     for provider in (() if previous else providers):
         clients = {language: SearchDiscovery(
             timeout=args.timeout, providers=(provider,), language=language,
+            search_budget=SearchBudget(CampaignStore(config.database_url, initialize=False)),
+            search_budget_owner_ref='free-benchmark',
             openserp_url=config.openserp_url,
             openserp_request_timeout_seconds=config.openserp_request_timeout_seconds,
             searxng_url=config.searxng_url, proxy_profile=args.profile,

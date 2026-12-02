@@ -1,5 +1,7 @@
 import json
 import io
+import hashlib
+import time
 import tempfile
 import threading
 from pathlib import Path
@@ -8,7 +10,10 @@ from types import SimpleNamespace
 from urllib.request import Request,urlopen
 from urllib.error import HTTPError
 import unittest
+from unittest.mock import patch
 
+from realtime import site_insights
+from realtime.access_gate import AccessGate, COOKIE
 from realtime.insights import InsightService
 from realtime.insights_server import InsightHandler
 from realtime.product import ProductError
@@ -30,9 +35,11 @@ class InsightHTTPTests(unittest.TestCase):
         self.base='http://127.0.0.1:'+str(self.server.server_port)
     def tearDown(self):
         self.server.shutdown();self.server.server_close();self.thread.join();self.service.close();self.tmp.cleanup()
-    def req(self,path,body=None,key='owner',headers=None,raw=None):
+    def req(self,path,body=None,key='owner',headers=None,raw=None,*,site=False):
         data=raw if raw is not None else json.dumps(body).encode() if body is not None else None
-        req=Request(self.base+'/v1/insights'+path,data=data,headers={'Authorization':'Bearer '+key,**({'Content-Type':'application/json'} if data is not None else {}),**(headers or {})})
+        prefix = site_insights.PREFIX if site else '/v1/insights'
+        auth = {'Authorization':'Bearer '+key} if key else {}
+        req=Request(self.base+prefix+path,data=data,headers={**auth,**({'Content-Type':'application/json'} if data is not None else {}),**(headers or {})})
         try:
             with urlopen(req) as r:return r.status,r.read(),r.headers
         except HTTPError as e:return e.code,e.read(),e.headers
@@ -65,3 +72,35 @@ class InsightHTTPTests(unittest.TestCase):
         self.assertEqual(self.req('/datasets/'+did+'/delete',{'revision':2})[0],409)
         self.assertEqual(self.req('/datasets/'+did+'/delete',{'revision':1})[0],200)
         self.assertEqual(self.req('/datasets/'+did)[0],404)
+
+    def test_site_key_shares_insights_without_granting_customer_data(self):
+        private = self.create()
+        secret = 'ab' * 32
+        proof_file = Path(self.tmp.name) / 'checked-proof'
+        proof_file.write_text(secret)
+        now = int(time.time())
+        gate = AccessGate(dict(key_sha256=hashlib.sha256(b'site test key').hexdigest(),
+                               cookie_secret='cd' * 32, research_proof_secret=secret,
+                               origin='https://site.example'), lambda: now)
+        first_cookie = COOKIE + '=' + gate.issue_cookie()
+        second_cookie = COOKIE + '=' + gate.issue_cookie()
+        self.assertNotEqual(first_cookie, second_cookie)
+        first = {'X-SearchFlow-Research-Proof': gate.research_proof(first_cookie),
+                 'Origin':'https://site.example','Host':'site.example','Idempotency-Key':'shared-fixture'}
+        now += 1
+        second = {'X-SearchFlow-Research-Proof': gate.research_proof(second_cookie)}
+        imported = {'name':'site fixture','mode':'voc','records':[{'text_raw':'shared sample'}]}
+        with patch.object(site_insights, 'PROOF_PATH', proof_file):
+            self.assertEqual(self.req('/datasets',site=True)[0],401)
+            self.assertEqual(self.req('/datasets',site=True,headers={'X-SearchFlow-Research-Proof':'0'*80})[0],401)
+            self.assertEqual(self.req('/datasets',imported,site=True,headers={**first,'Origin':'https://other.example'})[0],403)
+            self.assertEqual(self.req('/datasets',{'name':'private history','filters':{'scope':'accessible'}},site=True,headers=first)[0],403)
+            status, raw, _ = self.req('/datasets',imported,site=True,key=None,headers=first)
+            self.assertEqual(status,201)
+            shared = json.loads(raw)['id']
+            status, raw, _ = self.req('/datasets',site=True,key=None,headers=second)
+            self.assertEqual(status,200)
+            self.assertEqual([item['id'] for item in json.loads(raw)['datasets']], [shared])
+            self.assertEqual(self.req('/datasets/'+private+'/export?format=csv',site=True,headers=second)[0],404)
+            self.assertEqual(self.req('/datasets/'+shared+'/export?format=csv',site=True,key=None,headers=second)[0],200)
+            self.assertEqual(self.req('/datasets/'+shared)[0],404)

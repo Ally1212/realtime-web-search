@@ -55,6 +55,10 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/healthz":
             self.send_body(b"ok", "text/plain")
             return
+        if path.startswith("/api/site/research/"):
+            from .site_research import handle as site_handle
+            site_handle(self, method, path)
+            return
         if path.startswith("/v1/google/local/") or (
                 path.startswith("/v1/google/places/")
                 and not path.endswith("/reference")):
@@ -82,11 +86,15 @@ class Handler(BaseHTTPRequestHandler):
         pass
 
 
+class GatewayHTTPServer(ThreadingHTTPServer):
+    request_queue_size = 128
+
+
 def serve() -> None:
     build()
     host = os.getenv("WEB_HOST", "127.0.0.1")
     port = int(os.getenv("WEB_PORT", "18096"))
-    server = ThreadingHTTPServer((host, port), Handler)
+    server = GatewayHTTPServer((host, port), Handler)
     print(f"Google research gateway listening on http://{host}:{port}", flush=True)
     try:
         server.serve_forever()

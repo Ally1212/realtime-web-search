@@ -6,6 +6,7 @@ from email.utils import parsedate_to_datetime
 
 from .product import ProductError
 from .serp_fields import normalize_serp_url
+from .search_budget import ERROR_CODES as SEARCH_BUDGET_ERRORS
 
 PROXY_RETRY_CODES = {
     'proxy_pool_unavailable', 'proxy_transport_failed', 'google_web_circuit_open',
@@ -27,11 +28,17 @@ def retry_interval(code):
     return RATE_LIMIT_RETRY_SECONDS if code == 'upstream_rate_limited' else RETRY_INTERVAL_SECONDS
 WEB_DELIVERY_RESERVE_SECONDS = 25
 WEB_MAX_LIVE_SECONDS = 900
+WEBSITE_WEB_MIN_LIVE_SECONDS = 720
+WEBSITE_WEB_DELIVERY_RESERVE_SECONDS = 120
+WEBSITE_WEB_READBACK_RESERVE_SECONDS = 300
 WEB_RECOVERY_ROUNDS = 10
 WEB_RECOVERY_STALL_ROUNDS = 2
 WEB_MIN_RESUME_SECONDS = 30
 WEB_PERMANENT_BLOCK_CODES = {'google_http_403', 'google_captcha', 'google_consent'}
 WEB_ACCESS_BLOCK_CODES = WEB_PERMANENT_BLOCK_CODES | {'google_http_429'}
+WEB_FIRST_PAGE_BLOCKED = 'serp_page1_blocked'
+WEB_FIRST_PAGE_FAILURE_CODES = WEB_PERMANENT_BLOCK_CODES | {
+    WEB_FIRST_PAGE_BLOCKED, 'google_region_mismatch', 'serp_locale_unverified'}
 
 
 def web_deadline_seconds(max_items):
@@ -77,8 +84,28 @@ _ALIASES = {
 COLLECTION_ERROR_CODES = PROXY_RETRY_CODES | {
     'google_http_403', 'upstream_rate_limited', 'google_captcha', 'openserp_proxy_auth',
     'upstream_no_successful_result',
-    'search_deadline_exceeded',
+    'search_deadline_exceeded', WEB_FIRST_PAGE_BLOCKED, 'google_region_mismatch', 'serp_locale_unverified',
 }
+COLLECTION_ERROR_CODES = COLLECTION_ERROR_CODES | SEARCH_BUDGET_ERRORS
+
+
+def check_web_first_page(rows, errors, *, before_delivery=False):
+    first_page = [row for row in rows if row.get('page') == 1]
+    blocked = any(
+        row.get('classification') in ('empty', 'captcha')
+        or row.get('error_code') in WEB_FIRST_PAGE_FAILURE_CODES
+        or row.get('http_status') == 403
+        for row in first_page
+    )
+    blocked = blocked or any(
+        error.startswith('page 1: google web ')
+        and error.rsplit(' ', 1)[-1] in WEB_FIRST_PAGE_FAILURE_CODES
+        for error in errors or ()
+    )
+    substitute = (before_delivery and not any(row.get('classification') == 'results' for row in first_page)
+                  and any(row.get('classification') == 'results' for row in rows))
+    if blocked or substitute:
+        raise ProductError(WEB_FIRST_PAGE_BLOCKED, '首页搜索结果不可用', 503)
 
 
 def collection_error(rows, errors):
@@ -161,16 +188,25 @@ def web_page_samples(rows):
     return samples
 
 
-def recover_web_pages(rows, errors, *, spec, state, save, run, read, can_start, remaining):
+def pending_web_pages(rows, page_budget):
+    return set(range(1, page_budget + 1)) - blocked_web_pages(rows) - web_page_samples(rows).keys()
+
+
+def recover_web_pages(rows, errors, *, spec, state, save, run, read, can_start, remaining,
+                      prioritize_coverage=False, refresh_successful=True):
     """Use the remaining live budget without extending the requested page range."""
     page_budget, requested = spec['google_pages'], spec['max_items']
     pages = set(range(1, page_budget + 1))
     state.pop('web_recovery_stop_reason', None)
+    check_web_first_page(rows, errors)
     while rows and can_start():
         samples = web_page_samples(rows)
         page_urls = {page: set().union(*observations) for page, observations in samples.items()}
         previous_urls = set().union(*page_urls.values())
-        if len(previous_urls) >= requested:
+        eligible = pages - blocked_web_pages(rows)
+        missing = eligible - page_urls.keys()
+        has_enough = len(previous_urls) >= requested
+        if has_enough and not (prioritize_coverage and missing):
             break
         rounds = state.get('web_recovery_rounds', 0)
         if rounds >= WEB_RECOVERY_ROUNDS:
@@ -189,12 +225,12 @@ def recover_web_pages(rows, errors, *, spec, state, save, run, read, can_start, 
         code = collection_error(rows, errors)
         if errors and code in PROXY_RETRY_CODES:
             break
-        eligible = pages - blocked_web_pages(rows)
-        missing = eligible - page_urls.keys()
         untried = eligible - {row['page'] for row in rows}
         refreshable = {page for page in eligible & page_urls.keys()
                        if 0 < len(page_urls[page]) < spec['page_size']
                        or len(page_urls[page]) > max(map(len, samples[page]))}
+        if not refresh_successful or (prioritize_coverage and has_enough):
+            refreshable = set()
         targets = untried or (missing if missing and rounds == 0 else missing | refreshable)
         if not targets:
             state['web_recovery_stop_reason'] = 'no_eligible_pages'
@@ -209,11 +245,13 @@ def recover_web_pages(rows, errors, *, spec, state, save, run, read, can_start, 
         state['web_recovery_rounds'] = rounds + 1
         save()
         errors = run(skip_web_pages=pages - targets, refresh_web_pages=targets & refreshable)
-        updated = read()
-        rows = updated
+        rows = read()
+        check_web_first_page(rows, errors)
         if errors and collection_error((), errors) in PROXY_RETRY_CODES:
             break
-        if any(urls - previous_urls for observations in web_page_samples(rows).values() for urls in observations):
+        updated_samples = web_page_samples(rows)
+        if ((prioritize_coverage and updated_samples.keys() - samples.keys())
+                or any(urls - previous_urls for observations in updated_samples.values() for urls in observations)):
             state['web_recovery_stalled'] = 0
         elif collection_error(rows, errors) != 'upstream_rate_limited':
             state['web_recovery_stalled'] = state.get('web_recovery_stalled', 0) + 1
@@ -221,9 +259,9 @@ def recover_web_pages(rows, errors, *, spec, state, save, run, read, can_start, 
     return rows, errors
 
 
-def wait_for_web_capacity(errors, *, state, count, requested, remaining):
+def wait_for_web_capacity(errors, *, state, count, requested, remaining, coverage_pending=False):
     """Defer an incomplete live query through the existing shared cooldown."""
-    if (not errors or count >= requested or remaining <= RETRY_INTERVAL_SECONDS
+    if (not errors or (count >= requested and not coverage_pending) or remaining <= RETRY_INTERVAL_SECONDS
             or state.get('web_recovery_stop_reason')
             or state.get('web_recovery_rounds', 0) >= WEB_RECOVERY_ROUNDS):
         return
@@ -233,6 +271,8 @@ def wait_for_web_capacity(errors, *, state, count, requested, remaining):
 
 
 def check_collection(source, rows, errors, page_budget, *, deliver_saved=False):
+    if source == 'google_web':
+        check_web_first_page(rows, errors, before_delivery=True)
     successful = [r for r in rows if r['classification'] in ('results', 'empty')]
     if not successful:
         code = collection_error(rows, errors)

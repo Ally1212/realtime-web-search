@@ -18,6 +18,7 @@ import sqlite3
 import time
 
 from .campaign_store import CampaignStore, _POOLS
+from .search_budget import SearchBudget
 from .config import Config
 from .discovery import SearchDiscovery
 from .experiment_store import ExperimentStore
@@ -210,6 +211,8 @@ def main():
         state['delay']=min(state['delay'],DELAYS[-1])
         with audit:audit.execute('UPDATE hosts SET data=? WHERE group_hash=?',(json.dumps(state),state['group_hash']))
     transport=GoogleTransport(15,'zh',config.searxng_url)
+    transport.search_budget = SearchBudget(production)
+    transport.search_budget_owner_ref = 'google-recovery'
     last_request=0.;last_sync=time.time();last_report=0.
     try:
         while not stopped and store.get('state')=='running' and time.time()+20<store.get('deadline'):

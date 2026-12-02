@@ -1,0 +1,15 @@
+# Google 图片自托管方案核查
+
+截至 2026-11-22，**SearXNG 是值得保留的开源自托管候选，但尚未验证同一查询能返回 100 条去重后的真实 Google 图片元数据。** SearXNG 和 iCrawler 都直接依赖 Google 的响应。需要人工接管时，可用本地有界面浏览器，由用户操作验证码，采集程序仅读取用户加载的结果。此次核查使用上游源码、官方文档和离线样本，没有发起 Google 图片请求。
+
+| 方案 | 已核实的能力 | 对本次目标的影响 |
+| --- | --- | --- |
+| **SearXNG** | AGPL-3.0 开源服务，有官方容器和可开启的 JSON 输出。真正的 `google images` 引擎默认停用，直接请求 Google 图片且无需 API Key。`google cse images` 是单独的引擎。图片引擎支持分页，代码上限为 50 页，提取来源页、原图 URL、缩略图、标题和尺寸。11 月 17 日仍有相关代码更新，核查版本为 `2026.11.21+c6ee3e9fd`。 | 离线样本验证了字段解析。缺少宽或高时可触发 `KeyError`，遇到 Google `/sorry` 时会报 CAPTCHA。分页上限只说明代码接受的范围。每页返回量、去重后总量及目标服务器的可用性均待验证。 [容器安装](https://docs.searxng.org/admin/installation-docker.html) · [搜索 API](https://docs.searxng.org/dev/search_api.html) · [默认配置](https://github.com/searxng/searxng/blob/c6ee3e9fd0235004a694e63720efc869bb1e3594/searx/settings.yml#L1224-L1245) · [引擎源码](https://github.com/searxng/searxng/blob/c6ee3e9fd0235004a694e63720efc869bb1e3594/searx/engines/google_images.py#L16-L74) · [验证码识别源码](https://github.com/searxng/searxng/blob/c6ee3e9fd0235004a694e63720efc869bb1e3594/searx/engines/google.py#L248-L264) · [11 月 17 日提交](https://github.com/searxng/searxng/commit/cf3c20177b661d37c1b20562944861c962e8261a) |
+| **iCrawler** | MIT 开源 Python 库。内置 Google 图片采集器直接请求 Google，再从网页脚本中用正则抽取部分格式的图片链接。解析记录只输出 `file_url`，随后交给图片下载器。PyPI 最新版本为 `0.6.10`，发布于 2025-02-11。Google 采集文件最近变更于 2025-01-02，仓库主分支最近提交于 2025-12-10。 | 来源页、标题、缩略图和搜索排序缺失，`max_num=100` 是下载目标。现成的输出无法满足本项目的元数据验收。 [PyPI 发行记录](https://pypi.org/project/icrawler/0.6.10/#history) · [Google 源码](https://github.com/hellock/icrawler/blob/f2a326dc2b0798a5cdb14afd4753af9e86775e66/icrawler/builtin/google.py#L131-L212) · [Google 文件最新变更](https://github.com/hellock/icrawler/commit/f7f610795c6000f54a0f632cf38bf590d74a06ac) · [主分支提交](https://github.com/hellock/icrawler/commit/f2a326dc2b0798a5cdb14afd4753af9e86775e66) |
+| **本地浏览器与 Playwright** | Playwright 可在有界面模式暂停脚本，用户可在同一个可见会话中操作。Python 版 `v1.65.2` 发布于 2026-11-14。 | 可作为用户操作 Google 图片和人工处理验证码后的本地元数据提取工具。Google 图片的字段提取和去重仍需要项目实现，网页结构、限流和实际条数仍待验证。 [手动操作文档](https://playwright.dev/python/docs/api/class-page#page-pause) · [发行记录](https://github.com/microsoft/playwright-python/releases/tag/v1.65.2) · [Google 异常流量说明](https://support.google.com/websearch/answer/86640) |
+
+## 与现有 OpenSERP 比较
+
+截至本次核查，OpenSERP 最新版本 `v0.8.20` 于 2026-11-17 发布。`SearchImage` 沿用 `v0.8.12` 的浏览器滚动与右键提取流程，`BuildImageURL` 仍未使用 `Start`。本项目最近实测在第一批结果前遇到 429 或 CAPTCHA，最近一次百条任务在上次失败后冷却超过 10 分钟才发起，首屏仍收到 CAPTCHA，实际 1 次上游尝试和 0 条图片。SearXNG 提供独立的分页与字段解析实现，仍受同一 Google 上游约束，现有证据不足以支持生产替换。 [OpenSERP 发行记录](https://github.com/karust/openserp/releases/tag/v0.8.20) · [图片提取源码](https://github.com/karust/openserp/blob/v0.8.20/google/search.go) · [URL 构建源码](https://github.com/karust/openserp/blob/v0.8.20/google/url.go) · [线上任务证据](../output/google-images-100-20261122/extended-cooldown-task-state.json)
+
+100 条验收应固定同一关键词和搜索设置，只统计 Google 图片同次查询中按原图 URL 去重的真实结果，保留结果来源与原始字段。Google 托管的 Custom Search JSON API 需要搜索引擎标识和 API Key，已停止接纳新客户，现有客户过渡期限为 2027-01-01。 [Google 官方说明](https://developers.google.com/custom-search/v1/overview?hl=en)

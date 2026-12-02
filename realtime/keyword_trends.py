@@ -4,9 +4,12 @@ Values are normalized interest indices, never absolute search counts. The caller
 owns the session, credentials/proxy policy, persistence and query deadline.
 """
 import json
+from contextlib import nullcontext
 from datetime import datetime,timezone
 import requests
 from .proxy_pool import ProxyPoolUnavailable, ProxyTransportFailed, request_with_failover
+from .product import ProductError
+from .search_budget import ERROR_CODES as SEARCH_BUDGET_ERRORS
 
 class TrendsError(RuntimeError):
     def __init__(self,code):
@@ -80,6 +83,11 @@ def collect_saved(discovery,store,serp,campaign_id,query,geo,time_range):
     started=time.monotonic();status=None;error=None
     response=dict(schema_version='searchflow-keyword-trends-response-1',source='google_trends',trending_searches=[],search_parameters=dict(engine='google_trends',q=query,gl=geo.lower(),hl=discovery.language,geo=geo,time=time_range,mode='keyword'))
     def sample(chosen, timeout):
+        budget = getattr(discovery, 'search_budget', None)
+        with (budget.call('google_trends', 'google_explore', str(campaign_id)) if budget is not None else nullcontext()):
+            return source_sample(chosen, timeout)
+
+    def source_sample(chosen, timeout):
         with requests.Session() as session:
             session.headers.update({'User-Agent':'Mozilla/5.0','Accept-Language':'en-US,en;q=0.9'})
             if chosen:
@@ -107,6 +115,9 @@ def collect_saved(discovery,store,serp,campaign_id,query,geo,time_range):
                  'proxy_transport_failed' if isinstance(exc, ProxyTransportFailed) else
                  'trends_transport_error')
         classification='error'
+    except ProductError as exc:
+        error = exc.code if exc.code in SEARCH_BUDGET_ERRORS else 'trends_collection_policy_error'
+        classification = 'error'
     except Exception as exc:
         error='trends_collection_'+type(exc).__name__
         classification='error'
@@ -116,7 +127,7 @@ def collect_saved(discovery,store,serp,campaign_id,query,geo,time_range):
             request_id=serp.record(campaign_id,source='google_trends',provider='google_trends_explore',query=query,page=1,
                 language=discovery.language,results=[],response=response,elapsed_seconds=time.monotonic()-started,
                 classification=classification if 'classification' in locals() else 'error',http_status=status,error_code=error)
-            if error not in ('trends_proxy_unavailable','proxy_transport_failed'):
+            if error not in ('trends_proxy_unavailable','proxy_transport_failed') and error not in SEARCH_BUDGET_ERRORS:
                 serp.cache_feed(key,request_id,3600 if error is None else 120)
         finally:store.release_query_lease(key,lease)
     return rows(response,'google_trends'),[error] if error else []

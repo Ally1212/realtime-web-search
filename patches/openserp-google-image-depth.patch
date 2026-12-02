@@ -1,0 +1,302 @@
+diff --git a/google/image_depth_fixture_test.go b/google/image_depth_fixture_test.go
+new file mode 100644
+index 0000000..13282a5
+--- /dev/null
++++ b/google/image_depth_fixture_test.go
+@@ -0,0 +1,66 @@
++package google
++
++import (
++	"context"
++	"fmt"
++	"net/url"
++	"os"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/go-rod/rod"
++	"github.com/go-rod/rod/lib/launcher"
++	"github.com/karust/openserp/core"
++)
++
++func TestImageDepthFixtureWithMissingAndDuplicateTiles(t *testing.T) {
++	binary := os.Getenv("OPENSERP_TEST_CHROMIUM")
++	if binary == "" {
++		t.Skip("set OPENSERP_TEST_CHROMIUM to run the offline browser fixture")
++	}
++	chrome := launcher.New().Bin(binary).Headless(true)
++	control, err := chrome.Launch()
++	if err != nil {
++		t.Fatal(err)
++	}
++	client := rod.New().ControlURL(control)
++	if err := client.Connect(); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = client.Close(); chrome.Cleanup() })
++
++	var html strings.Builder
++	html.WriteString("<html><body oncontextmenu='return false'>")
++	html.WriteString("<div data-ved='missing'><a>no image link</a></div>")
++	for i := 0; i < 104; i++ {
++		// Include duplicates before the final results so they cannot create
++		// an apparent full task with fewer distinct image URLs.
++		imageIndex := i
++		if i >= 100 {
++			imageIndex = 99
++		}
++		href := fmt.Sprintf("/imgres?imgurl=https%%3A%%2F%%2Fexample.com%%2F%d.jpg&amp;imgrefurl=https%%3A%%2F%%2Fexample.org%%2Fpage&amp;h=400&amp;w=600", imageIndex)
++		fmt.Fprintf(&html, "<div data-ved='tile-%d'><a href='%s'><img alt='Image %d'></a></div>", i, href, i)
++	}
++	html.WriteString("</body></html>")
++	page := client.MustPage("data:text/html," + url.PathEscape(html.String()))
++	defer page.MustClose()
++	page.MustWaitLoad()
++
++	results := map[string]core.SearchResult{}
++	seen := map[string]struct{}{}
++	visited := map[string]struct{}{}
++	var engine Google
++	for _, cell := range page.MustElements("div[data-ved]") {
++		ctx, cancel := context.WithTimeout(context.Background(), 900*time.Millisecond)
++		engine.parseImageCell(cell.Context(ctx), results, seen, visited)
++		cancel()
++	}
++	if len(results) != 100 || len(seen) != 100 {
++		t.Fatalf("wanted 100 unique images, got %d results and %d URLs", len(results), len(seen))
++	}
++	if got := results["tile-0"]; got.Rank != 1 || got.Title != "Image 0" || !strings.Contains(got.Description, "Height:400, Width:600, Source Page: https://example.org/page") {
++		t.Fatalf("observed image metadata differs: %+v", got)
++	}
++}
+diff --git a/google/search.go b/google/search.go
+index 5b9b2da..25e08aa 100644
+--- a/google/search.go
++++ b/google/search.go
+@@ -502,7 +502,13 @@ func (gogl *Google) SearchImage(ctx context.Context, query core.Query) ([]core.S
+ 	gogl.logger.Debug("Starting image search, query: %+v", query)
+ 
+ 	searchResultsMap := map[string]core.SearchResult{}
+-	url, err := BuildImageURL(query)
++	// Use the ordinary landing grid; depth is reached by scrolling the same
++	// browser session. Google does not expose an image offset on this route.
++	initialQuery := query
++	if initialQuery.Limit > 20 {
++		initialQuery.Limit = 20
++	}
++	url, err := BuildImageURL(initialQuery)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -514,24 +520,48 @@ func (gogl *Google) SearchImage(ctx context.Context, query core.Query) ([]core.S
+ 
+ 	defer gogl.close(ctx, page)
+ 
++	budget := 65 * time.Second
++	if deadline, ok := ctx.Deadline(); ok {
++		budget = min(budget, time.Until(deadline)-2*time.Second)
++	}
++	imageCtx, cancel := context.WithTimeout(ctx, budget)
++	defer cancel()
++	imagePage := page.Context(imageCtx)
++	seenURLs := make(map[string]struct{})
++	visitedCells := make(map[string]struct{})
++
+ 	// Hard cap on outer scroll/parse passes. Google's image grid is virtualized
+ 	// and infinite-scroll: WaitLoad after scroll never settles and individual
+ 	// cells can hang on right-click. Cap iterations as a last-resort guard.
+ 	const maxImagePasses = 20
+ 	stagnant := 0
+ 	for pass := 0; pass < maxImagePasses && core.ShouldFetchResultPage(len(searchResultsMap), query.Limit, pass); pass++ {
+-		if err := ctx.Err(); err != nil {
++		if err := imageCtx.Err(); err != nil {
++			if ctx.Err() == nil && len(searchResultsMap) > 0 {
++				break
++			}
+ 			return *core.ConvertSearchResultsMap(searchResultsMap), err
+ 		}
+-		if _, err := page.Eval(`() => window.scrollBy(0, 1000000)`); err != nil {
+-			gogl.logger.Debug("Image page scroll failed: %s", err)
+-		}
+-		if err := core.SleepContext(ctx, 600*time.Millisecond); err != nil {
+-			return *core.ConvertSearchResultsMap(searchResultsMap), err
++		if pass > 0 {
++			if _, err := imagePage.Eval(`() => window.scrollBy(0, 1000000)`); err != nil {
++				gogl.logger.Debug("Image page scroll failed: %s", err)
++			}
++			if err := core.SleepContext(imageCtx, 600*time.Millisecond); err != nil {
++				if ctx.Err() == nil && len(searchResultsMap) > 0 {
++					break
++				}
++				return *core.ConvertSearchResultsMap(searchResultsMap), err
++			}
+ 		}
+ 
+-		resultElements, _, err := core.WaitForElements(ctx, page, []string{Selectors.ImageResults}, gogl.GetSelectorTimeout())
++		resultElements, _, err := core.WaitForElements(imageCtx, page, []string{Selectors.ImageResults}, gogl.GetSelectorTimeout())
+ 		if err != nil {
++			if imageCtx.Err() != nil {
++				if ctx.Err() == nil && len(searchResultsMap) > 0 {
++					break
++				}
++				return *core.ConvertSearchResultsMap(searchResultsMap), imageCtx.Err()
++			}
+ 			if pageErr := gogl.classifyPage(page, query.ProxyURL); errors.Is(pageErr, core.ErrCaptcha) {
+ 				gogl.logger.Error("Captcha detected: %s", url)
+ 				return *core.ConvertSearchResultsMap(searchResultsMap), core.ErrCaptcha
+@@ -541,22 +571,23 @@ func (gogl *Google) SearchImage(ctx context.Context, query core.Query) ([]core.S
+ 
+ 		before := len(searchResultsMap)
+ 		for _, r := range resultElements {
+-			if err := ctx.Err(); err != nil {
+-				return *core.ConvertSearchResultsMap(searchResultsMap), err
+-			}
+-			gogl.parseImageCell(r, searchResultsMap)
+-			// Always remove the cell so the next outer iteration only sees
+-			// freshly-scrolled elements. Without this we re-iterate the same
+-			// already-parsed cells and the loop scales O(n²) — or worse,
+-			// hangs entirely when right-click on a stale node never returns.
+-			if err := r.Remove(); err != nil {
+-				gogl.logger.Debug("Failed to remove parsed image element: %s", err)
++			if imageCtx.Err() != nil {
++				break
+ 			}
++			cellCtx, stopCell := context.WithTimeout(imageCtx, 900*time.Millisecond)
++			gogl.parseImageCell(r.Context(cellCtx), searchResultsMap, seenURLs, visitedCells)
++			stopCell()
+ 			if query.Limit > 0 && len(searchResultsMap) >= query.Limit {
+ 				break
+ 			}
+ 		}
+ 
++		if imageCtx.Err() != nil {
++			if ctx.Err() == nil && len(searchResultsMap) > 0 {
++				break
++			}
++			return *core.ConvertSearchResultsMap(searchResultsMap), imageCtx.Err()
++		}
+ 		if len(searchResultsMap) == before {
+ 			stagnant++
+ 			if stagnant >= 2 {
+@@ -570,69 +601,78 @@ func (gogl *Google) SearchImage(ctx context.Context, query core.Query) ([]core.S
+ 	return *core.ConvertSearchResultsMap(searchResultsMap), nil
+ }
+ 
+-// parseImageCell extracts one image result from a Google image grid cell and
+-// stores it in dst keyed by the cell's data-ved. Returns silently on any
+-// failure — the surrounding loop calls r.Remove() unconditionally so a
+-// problem cell can't stall the outer scroll loop.
+-func (gogl *Google) parseImageCell(r *rod.Element, dst map[string]core.SearchResult) {
+-	// Right-clicking a Google image cell forces it to materialize its
+-	// `imgres` link (the grid is virtualized; href is absent until the
+-	// cell is interacted with).
+-	if err := r.Click(proto.InputMouseButtonRight, 1); err != nil {
+-		gogl.logger.Debug("Right-click on image cell failed: %s", err)
+-		return
+-	}
+-
++// parseImageCell collects metadata from each rendered tile at most once.
++// Keep the grid intact so its own scroll behavior can load later results.
++func (gogl *Google) parseImageCell(r *rod.Element, dst map[string]core.SearchResult, seenURLs, visitedCells map[string]struct{}) {
+ 	dataVed, err := r.Attribute("data-ved")
+ 	if err != nil || dataVed == nil || strings.TrimSpace(*dataVed) == "" {
+-		gogl.logger.Debug("Missing data-ved attribute")
+ 		return
+ 	}
+-	resultKey := *dataVed
+-	if _, ok := dst[resultKey]; ok {
++	if _, visited := visitedCells[*dataVed]; visited {
+ 		return
+ 	}
++	visitedCells[*dataVed] = struct{}{}
+ 
+-	link, err := r.Element(Selectors.ImageLink)
+-	if err != nil {
+-		link, err = r.Element(Selectors.ImageLinkFallback)
+-		if err != nil {
++	link, image, ok := imageCellLink(r)
++	if !ok {
++		// The grid may materialize the target only after a context click.
++		if err := r.Click(proto.InputMouseButtonRight, 1); err != nil {
++			return
++		}
++		link, image, ok = imageCellLink(r)
++		if !ok {
+ 			return
+ 		}
+ 	}
+-
+-	linkText, err := link.Property("href")
+-	if err != nil {
+-		gogl.logger.Debug("Missing href")
++	if _, seen := seenURLs[image.OriginalURL]; seen {
+ 		return
+ 	}
++	title := imageCellTitle(r, link)
++	seenURLs[image.OriginalURL] = struct{}{}
++	dst[*dataVed] = core.SearchResult{
++		Rank:        len(dst) + 1,
++		URL:         image.OriginalURL,
++		Title:       title,
++		Description: fmt.Sprintf("Height:%v, Width:%v, Source Page: %v", image.Height, image.Width, image.PageURL),
++	}
++}
+ 
+-	imgSrc, err := parseSourceImageURL(linkText.String())
++func imageCellLink(cell *rod.Element) (*rod.Element, SourceImage, bool) {
++	links, err := cell.Elements(Selectors.ImageLinkFallback)
+ 	if err != nil {
+-		gogl.logger.Error("Failed to parse image URL: %v", err)
+-		return
++		return nil, SourceImage{}, false
+ 	}
+-	if strings.TrimSpace(imgSrc.OriginalURL) == "" {
+-		return
++	for _, link := range links {
++		href, err := link.Property("href")
++		if err != nil {
++			continue
++		}
++		image, err := parseSourceImageURL(href.String())
++		if err == nil && strings.TrimSpace(image.OriginalURL) != "" {
++			return link, image, true
++		}
+ 	}
++	return nil, SourceImage{}, false
++}
+ 
+-	title := core.FirstNonEmptyText(r, Selectors.ImageTitle...)
+-	if title == "" {
+-		title = core.FirstNonEmptyAttribute(r, "alt", "img")
++func imageCellTitle(cell, link *rod.Element) string {
++	if headings, err := cell.Elements("h3"); err == nil && len(headings) > 0 {
++		if text := core.ElementText(headings[0]); text != "" {
++			return text
++		}
+ 	}
+-	if title == "" {
+-		title = core.FirstNonEmptyAttribute(r, "aria-label", "a")
++	if text := core.ElementText(link); text != "" {
++		return text
+ 	}
+-	if title == "" {
+-		title = "No title"
++	if images, err := cell.Elements("img"); err == nil && len(images) > 0 {
++		if alt, err := images[0].Attribute("alt"); err == nil && alt != nil && strings.TrimSpace(*alt) != "" {
++			return strings.TrimSpace(*alt)
++		}
+ 	}
+-
+-	dst[resultKey] = core.SearchResult{
+-		Rank:        len(dst) + 1,
+-		URL:         imgSrc.OriginalURL,
+-		Title:       title,
+-		Description: fmt.Sprintf("Height:%v, Width:%v, Source Page: %v", imgSrc.Height, imgSrc.Width, imgSrc.PageURL),
++	if label, err := link.Attribute("aria-label"); err == nil && label != nil && strings.TrimSpace(*label) != "" {
++		return strings.TrimSpace(*label)
+ 	}
++	return "No title"
+ }
+ 
+ func (gogl *Google) close(ctx context.Context, page *rod.Page) {

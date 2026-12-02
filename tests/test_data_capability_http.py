@@ -19,6 +19,7 @@ from realtime.data_capability_store import CapabilityData
 from realtime.product_http import handle, openapi
 from tests import test_product as product_tests
 from tests.test_data_capability_facts import parameters, result as fixture_result
+from tests.search_budget_fixture import configure_fixture_search_budget
 
 
 class CapabilitySchemaTests(unittest.TestCase):
@@ -64,6 +65,7 @@ class CapabilityHTTPTests(unittest.TestCase):
         self.data = CapabilityData(self.dsn, clock=lambda: self.now)
         self.data.initialize()
         self.provider = 'fixture-http-not-real-provider'
+        configure_fixture_search_budget(self.data, [self.provider])
         self.grants = {c: dict(capability=c, status='approved', provider=self.provider,
                                license_id='fixture-only', allowed_use='isolated_test', retention_days=1,
                                billing_unit='fixture-call', currency='USD', maximum_cost='0.40', raw_response_retention_allowed=True,

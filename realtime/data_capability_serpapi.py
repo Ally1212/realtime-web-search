@@ -359,6 +359,17 @@ class SerpAPITrendsAdapter:
     def __call__(self,context):
         if self.retry_policy.maximum_attempts>1 or context.source_retry_policy is not None:
             return self._with_retries(context)
+        if context.before_call is not None:
+            if not callable(context.before_call) or not callable(context.confirm_bill) or self.call_ceiling is None:
+                raise SourceFailure('source_call_journal_unavailable',actual_cost='0')
+            if not self.enabled:
+                raise SourceFailure('source_adapter_disabled',actual_cost='0')
+            if context.canceled() or self._clock()>=context.deadline:
+                raise SourceFailure('source_canceled_before_call',actual_cost='0')
+            self.validate_parameters(context.parameters)
+            try:context.before_call('query',str(self.call_ceiling))
+            except ProductError as exc:raise SourceFailure(exc.code,actual_cost='0') from None
+            return self._once(context,phase='query',capture_checkpoint=False)
         return self._once(context)
 
     def _with_retries(self,context):
@@ -381,7 +392,7 @@ class SerpAPITrendsAdapter:
                 if exc.retryable and session.again(exc.retry_after,context.deadline):continue
                 raise SourceFailure(exc.code,actual_cost=session.spent,retry_after=exc.retry_after,billing_evidence=evidence()) from None
 
-    def _once(self, context, *, phase=None):
+    def _once(self, context, *, phase=None, capture_checkpoint=True):
         if not self.enabled:
             raise SourceFailure('source_adapter_disabled', actual_cost='0')
         if self.retain_raw and context.response is None:
@@ -394,7 +405,7 @@ class SerpAPITrendsAdapter:
             raise SourceFailure('source_deadline_expired', actual_cost='0')
         def capture(**kwargs):
             if context.response is not None:
-                if phase is None:context.response.save(**kwargs)
+                if phase is None or not capture_checkpoint:context.response.save(**kwargs)
                 else:context.response.checkpoint(phase,**kwargs)
         params['api_key'] = self._credential
         try:

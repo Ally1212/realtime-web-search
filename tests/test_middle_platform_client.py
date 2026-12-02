@@ -28,6 +28,14 @@ class MiddlePlatformTests(unittest.TestCase):
         self.client = MiddlePlatformClient('https://middle.test', 'server-secret', session=self.session)
         self.session.request.return_value = response(202, envelope())
 
+    def test_website_web_shares_the_11_page_collection_budget_for_small_results(self):
+        from realtime.middle_platform_client import SearchMiddlePlatformClient
+        client = SearchMiddlePlatformClient('https://middle.test', 'server-secret', session=self.session)
+        client.create('tenant-a', {'query': 'battery', 'max_items': 10}, 'website', website_web=True)
+        sent = self.session.request.call_args.kwargs['json']
+        self.assertEqual(sent['deadline_seconds'], 720)
+        self.assertEqual(sent['max_items'], 10)
+
     def test_create_uses_official_contract_and_scoped_retry_key(self):
         result = self.client.create('tenant-a', {'query': ' battery ', 'source': 'google_web'}, 'retry-1')
         self.assertEqual(result['stage'], 'submitted_to_middle')
@@ -66,6 +74,44 @@ class MiddlePlatformTests(unittest.TestCase):
                 self.assertEqual(result['stage'], stage)
                 self.assertFalse(result['download_ready'])
                 self.assertFalse(result['readback_verified'])
+
+    def test_official_live_envelope_without_dataset_does_not_assert_scope(self):
+        data = envelope('succeeded')
+        del data['live_query']['dataset_id']
+        self.session.request.return_value = response(200, data)
+        result = self.client.status('live-1')
+        self.assertEqual(result['platform_status'], 'succeeded')
+        self.assertNotIn('dataset_id', result)
+        self.assertFalse(result['download_ready'])
+        self.assertFalse(result['readback_verified'])
+
+    def test_missing_live_dataset_does_not_weaken_document_scope(self):
+        data = envelope('succeeded')
+        del data['live_query']['dataset_id']
+        self.session.request.return_value = response(200, data)
+        self.client.status('live-1')
+        self.session.request.return_value = response(200, dict(live_query_id='live-1',
+            items=[{'document': dict(id='doc-1', dataset_id='other', source_platform='google_search')}]))
+        with self.assertRaises(ProductError) as caught:
+            self.client.results_page('live-1')
+        self.assertEqual(caught.exception.code, 'middle_invalid_response')
+
+    def test_create_with_official_envelope_still_sends_explicit_dataset(self):
+        data = envelope()
+        del data['live_query']['dataset_id']
+        self.session.request.return_value = response(202, data)
+        result = self.client.create('tenant-a', {'query': 'battery'}, 'retry-1')
+        self.assertEqual(self.session.request.call_args.kwargs['json']['dataset_id'], 'social_media_raw')
+        self.assertFalse(result['readback_verified'])
+
+    def test_optional_live_dataset_cannot_conflict_with_explicit_scope(self):
+        for dataset in (None, '', 'other'):
+            with self.subTest(dataset=dataset):
+                data = envelope()
+                data['live_query']['dataset_id'] = dataset
+                self.session.request.return_value = response(200, data)
+                with self.assertRaises(ProductError):
+                    self.client.status('live-1')
 
     def test_entitlement_and_credit_errors_are_explicit_and_redacted(self):
         for status, code in ((401, 'middle_unauthorized'), (402, 'middle_credit_required'),

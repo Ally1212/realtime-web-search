@@ -34,10 +34,13 @@ def config():
 
 def availability():
     c=config()
+    global_active_limit = c.get('global_active_limit')
+    if type(global_active_limit) is not int or global_active_limit < 1:
+        global_active_limit = 4
     return dict(enabled=c.get('enabled') is True, configured=c.get('enabled') is True,
                 provider='gosom', version=VERSION, modes=['text','nearby'], max_results=100,
                 cache_ttl_seconds=TTL, details_on_demand=False, exports=True,
-                global_active_limit=4, per_space_active_limit=2, poll_after_seconds=3,
+                global_active_limit=global_active_limit, per_space_active_limit=2, poll_after_seconds=3,
                 middle_enabled=False, region_is_metadata=True, included_type_behavior='keyword_hint', cities=[dict(name=k,lat=v[0],lng=v[1]) for k,v in CITIES.items()],
                 attribution='Google Maps', ordering='distance', mode='fast',
                 notice='按距离排序，每次最多100家；实际数量取决于当前地图结果，不提供完整评论。')

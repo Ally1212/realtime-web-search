@@ -127,11 +127,7 @@
   }
 
   function readResearch(url, signal) {
-    const siteSession = legacyHistory.dataset.auth === 'site';
-    return googleResearchRead(siteSession ? url : url.replace('/api/site/research/', '/v1/google/'), {
-      signal,
-      ...(siteSession || !productKey ? {} : {headers:{Authorization:'Bearer ' + productKey}}),
-    });
+    return grFetch(url.replace('/api/site/research/', '/v1/google/'), {signal});
   }
 
   function hostname(value) {

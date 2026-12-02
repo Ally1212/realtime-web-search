@@ -71,7 +71,7 @@ def test_route_migrates_valid_original_receipt_and_allows_read_only():
         test_request.headers['Cookie'] = session()+'; '+pair(cookie)
         test_request.path = '/api/quick-request/'+JOB
         handle(test_request, 'GET')
-        store.job.assert_called_once_with('workspace',JOB)
+        store.quick_status.assert_called_once_with('workspace',JOB,detail=True)
         test_request.path += '/cancel'
         handle(test_request, 'POST')
         assert test_request.send_json.call_args.args[1] == 404

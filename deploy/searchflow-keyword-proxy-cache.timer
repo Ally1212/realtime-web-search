@@ -1,0 +1,11 @@
+[Unit]
+Description=Refresh SearchFlow keyword proxy snapshot every minute
+
+[Timer]
+OnBootSec=30
+OnUnitActiveSec=60
+AccuracySec=5
+Unit=searchflow-keyword-proxy-cache.service
+
+[Install]
+WantedBy=timers.target

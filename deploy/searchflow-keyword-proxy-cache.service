@@ -1,0 +1,22 @@
+[Unit]
+Description=Publish private proxy snapshot for SearchFlow keyword monitoring
+After=local-fs.target
+
+[Service]
+Type=oneshot
+User=root
+Group=root
+SupplementaryGroups=1000
+ExecStart=/usr/bin/python3 /usr/local/libexec/searchflow-keyword-proxy-cache.py --source /home/azureuser/projects/realtime-web-search-openserp/state/proxies/private.json --destination /var/lib/searchflow-keyword-proxies/private.json --group 1000
+UMask=0027
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+PrivateTmp=true
+PrivateNetwork=true
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ReadWritePaths=/var/lib/searchflow-keyword-proxies
+TimeoutStartSec=15

@@ -59,10 +59,11 @@ class QuickRequestTests(TestCase):
         self.assertEqual(invalid.send_json.call_args.args[1], 400)
         self.assertEqual(self.store.cancel_quick_submission.call_count, 1)
 
-    def test_images_without_middle_contract_do_not_start_local_job(self):
+    def test_retired_images_do_not_start_local_job(self):
         h = self.handler(payload={'query': 'battery', 'source': 'google_images'})
         handle(h, 'POST')
-        self.assertEqual(h.send_json.call_args.args[1], 409)
+        self.assertEqual(h.send_json.call_args.args[1], 410)
+        self.assertEqual(h.send_json.call_args.args[0]['code'], 'google_images_retired')
         self.store.submit.assert_not_called()
 
     def test_reject_cross_origin_and_missing_flow_header_before_submit(self):
@@ -76,10 +77,10 @@ class QuickRequestTests(TestCase):
         h = self.handler('/api/quick-request/'+job, **{'X-Quick-Token': receipt('other', job)})
         handle(h, 'GET')
         self.assertEqual(h.send_json.call_args.args[1], 404)
-        self.store.job.assert_not_called()
+        self.store.quick_status.assert_not_called()
         h = self.handler('/api/quick-request/'+job, **{'X-Quick-Token': receipt('server-only', job)})
         handle(h, 'GET')
-        self.store.job.assert_called_once_with('site-account', job)
+        self.store.quick_status.assert_called_once_with('site-account', job, detail=True)
 
     def test_extra_parameters_and_unbounded_routes_are_rejected(self):
         h = self.handler(payload={'query': 'test', 'provider': 'serper'})

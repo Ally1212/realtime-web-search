@@ -1,17 +1,30 @@
 """Dedicated Maps Collector credentials and capability registration."""
+import json
+import threading
 import requests
 from .google_whale_readback import WhaleReadbackClient
-from .middle_maps_contract import CAPABILITIES
-from .middle_ingest import task_conflict
+from .middle_maps_contract import CAPABILITIES, MAPS_MESSAGE_BUDGET
+from .middle_ingest import processing_receipts, receipt_query, task_conflict
 from .product import ProductError
 
 
 class MapsCollector:
-    def __init__(self, base_url, collector_key, *, agent_id='', session=None):
+    def __init__(self, base_url, collector_key, *, agent_id='', session=None, max_concurrency=1, load=None):
         self.base_url = WhaleReadbackClient(base_url, collector_key).base_url
         self._key = collector_key
         self.agent_id = agent_id
-        self.session = session or requests.Session()
+        self._session = session
+        self._sessions = threading.local()
+        self.max_concurrency = max_concurrency
+        self.load = load
+
+    @property
+    def session(self):
+        if self._session is not None:
+            return self._session
+        if not hasattr(self._sessions, 'session'):
+            self._sessions.session = requests.Session()
+        return self._sessions.session
 
     def post(self, path, payload, *, realtime=False):
         if not path.startswith('/v1/') or '..' in path or '?' in path:
@@ -57,10 +70,11 @@ class MapsCollector:
 
     def register(self):
         data = self.post('/v1/collectors/register', dict(name='SearchFlow Maps Collector',
-            agent_type='google_maps', runtime='python', version='maps-query-1',
+            agent_type='google_maps', runtime='python', version='maps-place-1',
             supported_platforms=['google_maps'], supported_task_types=['live_query'],
-            declared_capabilities=CAPABILITIES, max_concurrency=1, current_load=0,
-            metadata=dict(mode='maps_query_snapshot', datasets=['google_maps_raw'], body=False)))
+            declared_capabilities=CAPABILITIES, max_concurrency=self.max_concurrency,
+            current_load=self.load() if self.load is not None else 0,
+            metadata=dict(mode='maps_place_snapshot', datasets=['google_maps_raw'], body=False)))
         if not isinstance(data, dict):
             raise ProductError('middle_invalid_response', '地图采集器注册响应无效', 503)
         ident = data.get('agent_id') or (data.get('agent') or {}).get('id') or (data.get('data') or {}).get('agent_id')
@@ -69,6 +83,8 @@ class MapsCollector:
         self.agent_id = ident
 
     def heartbeat(self, load):
+        if self.load is not None:
+            load = self.load()
         return self.post('/v1/collectors/heartbeat', dict(agent_id=self.agent_id, current_load=load))
 
     def upload_realtime(self, messages):
@@ -77,3 +93,35 @@ class MapsCollector:
             raise ProductError('middle_invalid_response', '地图入库接收回执不完整', 503)
         # Bulk acceptance is not persistence. The phase runner polls receipts.
         return data
+
+
+def persist_places(collector, messages):
+    """Submit unknown events in bounded batches and return only fixed receipts."""
+    if not messages:
+        return []
+    rows = [dict(payload=m, dataset_id=m['dataset_id'], record_key=m['source']['source_record_key'])
+            for m in messages]
+    try:
+        receipts = processing_receipts(
+            rows, collector.post('/v1/ingest/receipts', [receipt_query(row) for row in rows]))
+    except ValueError as exc:
+        raise ProductError('maps_invalid_receipts', '地点入库回执与本次提交不一致', 502) from exc
+    if any(r['status'] == 'failed' for r in receipts):
+        raise ProductError('maps_persistence_failed', '地图地点中台入库失败', 502)
+    batch, size = [], 2
+    for message, receipt in zip(messages, receipts, strict=True):
+        if receipt['status'] != 'unknown':
+            continue
+        length = len(json.dumps(message).encode()) + (2 if batch else 0)
+        if len(batch) == 25 or size + length > MAPS_MESSAGE_BUDGET:
+            break
+        batch.append(message)
+        size += length
+    if batch:
+        collector.upload_realtime(batch)
+    if any(r['status'] not in ('accepted', 'duplicate') for r in receipts):
+        return None
+    if (any(not r.get('document_id') or not r.get('version_id') for r in receipts)
+            or len({r['document_id'] for r in receipts}) != len(messages)):
+        raise ProductError('maps_invalid_receipts', '每个地图地点必须对应独立文档和固定版本', 502)
+    return receipts

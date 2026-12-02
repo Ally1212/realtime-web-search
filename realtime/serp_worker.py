@@ -13,6 +13,7 @@ from .proxy_pool import ProxyPool
 from .serp_store import SerpStore
 from .serp_console import ConsoleStore
 from .serp_fields import GOOGLE_SOURCES
+from .search_budget import SearchBudget
 
 
 def make_discovery(config: Config, store: CampaignStore, serp: SerpStore,
@@ -54,6 +55,7 @@ def make_discovery(config: Config, store: CampaignStore, serp: SerpStore,
         page_batch_releaser=store.release_google_page_batch,
         singleflight_acquirer=store.acquire_query_lease, singleflight_releaser=store.release_query_lease,
         serp_response_recorder=lambda **event: serp.record(cid, **event),
+        search_budget=SearchBudget(store), search_budget_owner_ref=cid,
     )
     # Old caches lack snippet/rank; do not reuse them as enriched SERP records.
     discovery.locale += ':serp-v1'
@@ -62,6 +64,9 @@ def make_discovery(config: Config, store: CampaignStore, serp: SerpStore,
         if opts['web_region'] != 'US':
             discovery.locale += ':' + opts['web_region']
     discovery.task_options = opts
+    discovery.transport.require_locale_evidence = bool(opts.get('require_locale_evidence'))
+    if discovery.transport.require_locale_evidence:
+        discovery.locale += ':verified-locale-v1'
     discovery.news_link_resolution = True
     discovery.serp_cache_campaign_id = cid
     from .serp_console import ConsoleStore
@@ -90,6 +95,12 @@ def run_serp_campaign(campaign_id: str, config: Config | None = None,
     campaign = store.campaign(campaign_id)
     if not campaign or campaign['status'] != 'active':
         return ()
+    from .image_collection_config import IMAGE_RETIRED_CODE, image_collection_enabled
+    if 'google_images' in (campaign.get('sources') or []) and not image_collection_enabled():
+        with store.connect() as db:
+            db.execute("UPDATE campaigns SET status='stopped',last_error=%s,updated_at=now() WHERE id=%s AND status='active'",
+                       (IMAGE_RETIRED_CODE, campaign_id))
+        return (IMAGE_RETIRED_CODE,)
     # Optional parameters live outside the legacy article schema.
     console = None
     if isinstance(serp, SerpStore):
@@ -110,7 +121,8 @@ def run_serp_campaign(campaign_id: str, config: Config | None = None,
     opts = campaign.get('serp_options') or {}
     discovery = make_discovery(config, store, serp, campaign, proxy_pool=proxy_pool)
     discovery.on_proxy_switch = on_proxy_switch
-    if opts.get('customer_private') and int(opts.get('web_pages') or config.google_web_max_pages) == 11:
+    discovery.require_web_first_page = bool(opts.get('customer_private') and 'google_web' in sources)
+    if opts.get('customer_private') and 'google_web' in sources:
         # Private live queries must attempt later pages even if one page fails.
         # This bounded invocation owns its page budget; no shared frontier lease.
         discovery.page_batch_acquirer = None
@@ -123,6 +135,7 @@ def run_serp_campaign(campaign_id: str, config: Config | None = None,
             discovery.live_collection_stop_at = collection_stop_at
             if collection_stop_at is not None:
                 discovery.query_concurrency = 1
+                discovery.proxy_provider_attempts = 1
             from .web_live_admission import reserve_live_web
             discovery.live_web_reserver = lambda proxy_hash, locale, interval: reserve_live_web(
                 store, config, proxy_hash, locale, interval)

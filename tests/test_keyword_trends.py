@@ -40,7 +40,7 @@ class SavedKeywordSeriesTests(unittest.TestCase):
         from uuid import uuid4
         from realtime.keyword_trends import collect_saved
         from realtime.customer_data import project
-        discovery=Mock(timeout=25,language='en',proxy_pool=None);discovery._cache_key.return_value='keyword-cache'
+        discovery=Mock(timeout=25,language='en',proxy_pool=None,search_budget=None);discovery._cache_key.return_value='keyword-cache'
         store=Mock();store.acquire_query_lease.return_value='lease'
         serp=Mock();serp.cached_feed.return_value=None;captured={};rid=str(uuid4())
         def record(cid,**event):captured.update(event);return rid

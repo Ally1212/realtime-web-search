@@ -90,7 +90,8 @@ class LocalJobStore:
         self.base = base
 
     def submit(self, account, payload, idem, *, _db=None):
-        if not availability()["enabled"]:
+        capabilities = availability()
+        if not capabilities["enabled"]:
             raise ProductError("google_places_disabled", "地图自建查询尚未启用", 503)
         p = parameters(payload)
         from .maps_provider import CITIES
@@ -109,12 +110,9 @@ class LocalJobStore:
                 if old["fingerprint"] != fingerprint:
                     raise ProductError("idempotency_conflict", "此幂等键已用于另一组 Maps 参数", 409)
                 return str(old["id"]), True
-            # Single Maps runner: reject excess queueing before reserving quota.
-            # Four admitted jobs can reach execution inside the five-minute
-            # queue deadline even at the 75-second provider timeout.
             db.execute('SELECT pg_advisory_xact_lock(20261112,22)')
             global_active = db.execute("SELECT count(*) n FROM sf_google_local_jobs WHERE status IN('queued','running')").fetchone()['n']
-            if global_active >= 4:
+            if global_active >= capabilities['global_active_limit']:
                 raise ProductError('maps_queue_full', '地图队列繁忙，请稍后沿用原幂等键重试', 429)
             active = db.execute("SELECT count(*) n FROM sf_google_local_jobs WHERE account_id=%s AND status IN('queued','running')", (aid,)).fetchone()["n"]
             web_active = db.execute("SELECT count(*) n FROM sf_jobs WHERE account_id=%s AND status IN('queued','running')", (aid,)).fetchone()["n"]

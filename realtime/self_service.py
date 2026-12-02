@@ -30,6 +30,12 @@ MONTHLY_LIMIT = 30
 SEARCH_ITEMS = 10
 MAPS_ITEMS = 20
 TOKEN = re.compile(r'[A-Za-z0-9_-]{43}')
+RESEARCH_PREFIX = PREFIX + 'research'
+RESEARCH_READ = re.compile(
+    r'/(?:capabilities|connections|comparisons|legacy-observations|quality|usage|'
+    r'analysis-jobs|monitors|watchlists|legacy-analysis/(?:news|trends|quality|requests/[^/]+)|'
+    r'domains/[^/]+/pages|evidence/[^/]+|exports(?:/[^/]+/content)?|reports(?:/[^/]+)?)'
+)
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sf_google_identities (
  subject text PRIMARY KEY, account_id uuid NOT NULL UNIQUE REFERENCES sf_accounts(id)
@@ -92,11 +98,11 @@ def cookie_token(handler, name):
     return value if TOKEN.fullmatch(value) else ''
 
 
-def google_start(config, verifier):
+def google_start(config, verifier, *, research=False):
     challenge = base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest()).decode().rstrip('=')
     return 'https://accounts.google.com/o/oauth2/v2/auth?' + urlencode({
         'client_id': config.client_id, 'redirect_uri': config.callback, 'response_type': 'code',
-        'scope': 'openid', 'state': digest('state:' + verifier),
+        'scope': 'openid', 'state': digest(('research:' if research else 'state:') + verifier),
         'code_challenge': challenge, 'code_challenge_method': 'S256',
     })
 
@@ -234,17 +240,18 @@ def handle(handler, method, parsed):
     if method == 'POST' and handler.headers.get('Origin') != config.origin:
         handler.send_json({'error': 'Invalid origin.', 'code': 'invalid_origin'}, 403)
         return True
-    if path in ('/app', '/app.js', '/app.css') and method == 'GET':
+    if path in ('/app', '/app.js', '/app.css', '/app/research', '/app/research.js',
+                '/app/research.css') and method == 'GET':
         from .public_workbench import asset, page
-        if path == '/app':
-            respond(handler, 200, page=page(config))
+        if path in ('/app', '/app/research'):
+            respond(handler, 200, page=page(config, research=path.endswith('/research')))
         else:
             content, mime = asset(path)
             handler.send_body(content, mime)
         return True
     if path == PREFIX + 'google/start' and method == 'GET':
         verifier = secrets.token_urlsafe(32)
-        respond(handler, 303, location=google_start(config, verifier),
+        respond(handler, 303, location=google_start(config, verifier, research=parsed.query == 'return=research'),
                 cookies=[cookie(LOGIN_STATE, verifier, STATE_TTL, 'Lax')])
         return True
 
@@ -257,14 +264,17 @@ def handle(handler, method, parsed):
             try:
                 args = parse_qs(parsed.query, max_num_fields=12)
                 code, state = args.get('code', []), args.get('state', [])
-                if (not verifier or len(code) != 1 or len(state) != 1 or not 1 <= len(code[0]) <= 2048
-                        or not hmac.compare_digest(state[0], digest('state:' + verifier))):
+                if not verifier or len(code) != 1 or len(state) != 1 or not 1 <= len(code[0]) <= 2048:
+                    raise ValueError('Invalid request state')
+                research = hmac.compare_digest(state[0], digest('research:' + verifier))
+                if not research and not hmac.compare_digest(state[0], digest('state:' + verifier)):
                     raise ValueError('Invalid request state')
                 session = sign_in(store, google_subject(config, code[0], verifier), token)
             except (ValueError, TypeError, AttributeError, requests.RequestException):
                 respond(handler, 303, location='/app?login=failed', cookies=[expired])
                 return True
-            respond(handler, 303, location='/app', cookies=[expired, cookie(SESSION, session, SESSION_TTL, 'Lax')])
+            respond(handler, 303, location='/app/research' if research else '/app',
+                    cookies=[expired, cookie(SESSION, session, SESSION_TTL, 'Lax')])
         elif path == PREFIX + 'logout' and method == 'POST':
             if token:
                 with store.base.connect() as db:
@@ -272,6 +282,13 @@ def handle(handler, method, parsed):
             respond(handler, 303, location='/app', cookies=[cookie(SESSION, '', 0, 'Lax')])
         elif path == PREFIX + 'usage' and method == 'GET':
             handler.send_json(workspace(store, token).usage())
+        elif path.startswith(RESEARCH_PREFIX + '/'):
+            suffix = path[len(RESEARCH_PREFIX):]
+            if (method == 'GET' and RESEARCH_READ.fullmatch(suffix)
+                    or method == 'POST' and suffix in ('/exports', '/reports')):
+                from .google_http import handle as research
+                return research(handler, method, browser_account=workspace(store, token).account)
+            handler.send_json({'error': 'Not found.'}, 404)
         elif path.startswith(PREFIX + 'maps/'):
             from .google_local_http import handle as maps
             if maps(handler, method, public=workspace(store, token)):

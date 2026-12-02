@@ -6,6 +6,7 @@ import threading
 import tempfile
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,11 +22,38 @@ from psycopg.conninfo import make_conninfo
 from realtime.campaign_store import CampaignStore
 from realtime.config import Config
 from realtime.product import ProductError, ProductStore, ProductService, compare_snapshots, domain_name, parameters, provision_admin_key, admin_secret
-from realtime.product_http import handle, openapi
+from realtime.product_http import data_openapi, handle, openapi
 from realtime.serp_console import ConsoleStore
 
 
 class ProductUnitTests(unittest.TestCase):
+    def test_data_api_catalog_opens_with_history_and_excludes_analysis(self):
+        document = data_openapi()
+        paths = document['paths']
+        self.assertEqual(next(iter(paths)), '/v1/data/requests')
+        for path in ('/v1/search', '/v1/jobs/{id}/status', '/v1/google/local/jobs',
+                     '/v1/data/requests/{id}/export', '/v1/data/subscriptions'):
+            self.assertIn(path, paths)
+        self.assertFalse(any(p.startswith(('/v1/analytics/', '/v1/monitors')) for p in paths))
+        self.assertEqual(len(paths), 17)
+        self.assertNotIn('/v1/keys', paths)
+        self.assertNotIn('/v1/data/quality', paths)
+        self.assertIn('/v1/keys', openapi()['paths'])
+        self.assertEqual(set(paths['/v1/data/subscriptions']), {'post'})
+        pull = paths['/v1/data/subscriptions/{id}/pull']['post']['requestBody']
+        self.assertTrue(pull['required'])
+        self.assertEqual(pull['content']['application/json']['example'], {})
+        self.assertIn('/v1/analytics/summary', openapi()['paths'])
+        sources = paths['/v1/search']['post']['requestBody']['content']['application/json']['schema']['properties']['source']
+        self.assertNotIn('google_images', sources['enum'])
+        self.assertIn('google_images_retired', sources['description'])
+        self.assertEqual(document['security'], [{'bearerAuth': []}])
+        self.assertEqual(set(document['components']['securitySchemes']), {'bearerAuth'})
+        for path, operations in paths.items():
+            expected = [] if path in ('/v1/docs', '/v1/capabilities') else [{'bearerAuth': []}]
+            for operation in operations.values():
+                self.assertEqual(operation['security'], expected, path)
+
     def test_admin_key_provision_is_private_and_idempotent(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ,{'SEARCHFLOW_ADMIN_KEY_FILE':tmp+'/private/key','SEARCHFLOW_ADMIN_KEY':''}):
             p=provision_admin_key();first=p.read_text()
@@ -76,6 +104,73 @@ class ProductIntegrationTests(unittest.TestCase):
 
     def submit(self,key='one',p=None):return self.store.submit(self.owner,p or {'query':'private query'},key,self.config)[0]
 
+    def test_shared_website_key_accepts_100_and_keeps_status_responsive(self):
+        from realtime.quick_request_http import handle as quick_handle
+        key = self.store.create_account(dict(name='shared website', monthly_limit=200, concurrency=100))
+
+        def request(index, job=None):
+            raw = json.dumps({'query': f'load test {index}'}).encode()
+            replies = []
+            path = '/api/quick-request'
+            headers = {'X-SearchFlow-Quick': '1', 'Host': 'test.local', 'Content-Type': 'application/json',
+                       'Content-Length': str(len(raw)), 'Idempotency-Key': f'load-{index}'}
+            if job:
+                path += '/' + job['id']
+                headers['X-Quick-Token'] = job['token']
+            handler = SimpleNamespace(
+                path=path, headers=headers, config=self.config, rfile=io.BytesIO(raw),
+                client_address=('127.0.0.1', 0),
+                send_json=lambda data, status=200: replies.append((status, data)))
+            quick_handle(handler, 'GET' if job else 'POST')
+            return replies[0]
+
+        with patch('realtime.quick_request_http.secret', return_value=key['api_key']), ThreadPoolExecutor(max_workers=32) as pool:
+            accepted = list(pool.map(request, range(100)))
+            self.assertEqual({status for status, _ in accepted}, {202})
+            jobs = [data for _, data in accepted]
+            self.assertEqual(len({job['id'] for job in jobs}), 100)
+            self.assertEqual(request(100)[1]['code'], 'concurrency_limit')
+            self.assertTrue(request(0)[1]['reused'])
+            checks = list(pool.map(lambda job: request(0, job), jobs * 3))
+            self.assertEqual({(status, result['status']) for status, result in checks}, {(200, 'queued')})
+            self.assertEqual(self.store.usage(key['account_id'])['reserved'], 100)
+            self.assertTrue(self.store.finish(jobs[0]['id'], 'cancelled'))
+            self.assertEqual(request(100)[0], 202)
+
+    def test_site_search_deadline_starts_on_dispatch_after_wait(self):
+        from realtime.middle_live_runtime import LiveRunner
+        job_id, _ = self.store.submit(self.owner, {'query':'queued', 'max_items':10},
+                                      'queued-then-run', self.config, site_queue=True)
+        with self.store.base.connect() as db:
+            job = db.execute("""UPDATE sf_jobs SET created_at=now()-interval '1 hour',
+                deadline_at=now()-interval '45 minutes' WHERE id=%s RETURNING *""", (job_id,)).fetchone()
+        runner = object.__new__(LiveRunner)
+        runner.source = 'google_web'
+        runner.store, runner.middle, runner.collector = self.store, Mock(), Mock()
+        runner.middle.create.return_value = {'middle_query_id': 'queued-live'}
+        runner.advance(job, admission_only=True)
+        with self.store.base.connect() as db:
+            dispatched = db.execute('SELECT * FROM sf_jobs WHERE id=%s', (job_id,)).fetchone()
+        self.assertEqual(dispatched['status'], 'running')
+        self.assertGreater(dispatched['deadline_at'], dispatched['enqueued_at'])
+        self.assertEqual((dispatched['deadline_at'] - dispatched['enqueued_at']).total_seconds(), 1020)
+
+    def test_website_progress_distinguishes_waiting_from_running(self):
+        first, _ = self.store.submit(self.owner, {'query': 'first'}, 'progress-first',
+                                     self.config, site_queue=True)
+        second, _ = self.store.submit(self.owner, {'query': 'second'}, 'progress-second',
+                                      self.config, site_queue=True)
+        queued = self.store.quick_status(self.owner['id'], second, detail=True)
+        self.assertEqual(queued['progress']['queue_ahead'], 1)
+        self.assertIsNone(queued['progress']['running_seconds'])
+        self.assertNotIn('recent_timing', queued['progress'])
+        self.assertNotIn('progress_campaign', queued)
+        self.assertNotIn('progress', self.store.quick_status(self.owner['id'], second))
+        with self.store.base.connect() as db:
+            db.execute("UPDATE sf_jobs SET status='running',enqueued_at=now() WHERE id=%s", (first,))
+        self.assertEqual(self.store.quick_status(self.owner['id'], second, detail=True)['progress']['queue_ahead'], 0)
+        self.assertIsNotNone(self.store.quick_status(self.owner['id'], first, detail=True)['progress']['running_seconds'])
+
     def test_internal_submission_rejects_old_providers_before_reserving(self):
         for provider in ('openserp', 'serper'):
             with self.assertRaises(ProductError) as error:
@@ -83,6 +178,55 @@ class ProductIntegrationTests(unittest.TestCase):
             self.assertEqual(error.exception.status, 410)
         self.assertEqual(self.store.jobs(self.owner['id']), [])
         self.assertEqual(self.store.usage(self.owner['id'])['reserved'], 0)
+
+    def test_retired_images_single_and_mixed_batch_never_reserve_quota_or_budget(self):
+        image = dict(query='retired images', source='google_images')
+        with patch.dict(os.environ, SEARCHFLOW_MIDDLE_IMAGES_ENABLED='true'):
+            for request in (lambda: self.store.submit(self.owner, image, 'retired', self.config),
+                            lambda: self.store.submit_batch(self.owner, {'searches': [
+                                {'query': 'valid web'}, image]}, 'retired-batch', self.config)):
+                with self.assertRaises(ProductError) as failure:
+                    request()
+                self.assertEqual((failure.exception.code, failure.exception.status), ('google_images_retired', 410))
+        self.assertEqual(self.store.jobs(self.owner['id']), [])
+        usage = self.store.usage(self.owner['id'])
+        self.assertEqual((usage['used'], usage['reserved']), (0, 0))
+        with self.store.base.connect() as db:
+            self.assertEqual(db.execute('SELECT count(*) n FROM sf_platform_months').fetchone()['n'], 0)
+
+    def test_legacy_image_job_can_pause_but_cannot_resume(self):
+        job_id, campaign_id = legacy_private_job(self.store, self.owner,
+            dict(query='old images', source='google_images'), 'legacy-pause', self.config)
+        self.assertEqual(self.store.job_action(self.owner['id'], job_id, 'pause')['execution_state'], 'paused')
+        with self.assertRaises(ProductError) as failure:
+            self.store.job_action(self.owner['id'], job_id, 'resume')
+        self.assertEqual((failure.exception.code, failure.exception.status), ('google_images_retired', 410))
+        self.assertEqual(self.base.campaign(campaign_id)['status'], 'paused')
+
+    def test_retired_image_pinned_history_remains_readable_and_exportable(self):
+        from tests.test_middle_images import row
+        from realtime.middle_live_runtime import selected_observation
+        from realtime.customer_data import CustomerDataStore, project
+        from realtime.customer_export import export_record
+        from psycopg.types.json import Jsonb
+        job_id = self.submit('historic-middle-image')
+        _, raw = selected_observation(row(), 'google_images', 20)
+        record = project(raw)
+        record.update(readback_verified=True, middle_versions=[dict(document_id='doc_old', version_id='ver_old')])
+        with self.store.base.connect() as db:
+            db.execute("UPDATE sf_jobs SET parameters=parameters||%s WHERE id=%s", (Jsonb(dict(source='google_images')), job_id))
+        self.store.finish(job_id, 'succeeded', dict(readback_verified=True, middle_record=record))
+        saved = CustomerDataStore(self.store, self.owner['id']).job_data(job_id)
+        self.assertEqual(saved, record)
+        with self.assertRaises(ProductError):
+            CustomerDataStore(self.store, self.other['account_id']).job_data(job_id)
+        handler = Mock()
+        export_record(handler, saved, 'jsonl')
+        self.assertEqual(json.loads(handler.send_body.call_args.args[0]), record)
+        export_record(handler, saved, 'csv')
+        import csv
+        rows = list(csv.DictReader(io.StringIO(handler.send_body.call_args.args[0].decode('utf-8-sig'))))
+        self.assertEqual([json.loads(value['record_json']) for value in rows if value['record_type'] == 'result'], record['occurrences'])
 
     def test_middle_job_preserves_quota_isolation_and_cancel_binding(self):
         from realtime.customer_data import CustomerDataStore
@@ -101,6 +245,25 @@ class ProductIntegrationTests(unittest.TestCase):
         self.assertEqual(cancelled['response']['middle_query_id'],'lq_bound')
         self.assertEqual(self.store.usage(self.owner['id'])['reserved'],0)
         self.assertEqual(self.store.usage(self.owner['id'])['used'],0)
+
+    def test_customer_cancel_keeps_middle_binding_written_after_owner_read(self):
+        job_id = self.submit('cancel-race', dict(query='battery', provider='middle'))
+        read_job = self.store.job
+
+        def bind_after_read(account_id, requested_job_id):
+            current = read_job(account_id, requested_job_id)
+            if current['status'] == 'queued':
+                with self.store.base.connect() as db:
+                    db.execute("UPDATE sf_jobs SET status='running',response=%s WHERE id=%s",
+                               (psycopg.types.json.Jsonb({'middle_query_id': 'lq_bound'}), job_id))
+            return current
+
+        with patch.object(self.store, 'job', side_effect=bind_after_read):
+            cancelled = self.store.cancel(self.owner['id'], job_id)
+        self.assertEqual(cancelled['status'], 'cancelled')
+        self.assertEqual(cancelled['response']['middle_query_id'], 'lq_bound')
+        usage = self.store.usage(self.owner['id'])
+        self.assertEqual((usage['reserved'], usage['used']), (0, 0))
 
     def test_cancel_quick_submission_resolves_without_creating_or_charging(self):
         key = 'quick-' + str(uuid4())
@@ -133,6 +296,25 @@ class ProductIntegrationTests(unittest.TestCase):
         self.store.finish(second,'failed',error='upstream_unavailable')
         u=self.store.usage(self.owner['id']);self.assertEqual((u['used'],u['reserved'],u['remaining']),(1,0,1))
         self.submit('after-refund')
+
+    def test_page_one_failure_refunds_once_and_preserves_failed_state(self):
+        from realtime.middle_live_runtime import LiveRunner
+
+        job_id = self.submit('blocked-first-page', dict(query='battery', provider='middle'))
+        job = self.store.job(self.owner['id'], job_id)
+        runner = object.__new__(LiveRunner)
+        runner.store = self.store
+        runner.collector, runner.middle, runner.stop_campaign = Mock(), Mock(), Mock()
+        state = dict(middle_query_id='lq_blocked', platform_task_ids=['task_blocked'], messages=[])
+
+        runner.fail_collection(job, state, 'serp_page1_blocked')
+        runner.fail_collection(job, state, 'serp_page1_blocked')
+
+        failed = self.store.job(self.owner['id'], job_id)
+        self.assertEqual((failed['status'], failed['charged'], failed['error_code']),
+                         ('failed', 0, 'serp_page1_blocked'))
+        usage = self.store.usage(self.owner['id'])
+        self.assertEqual((usage['used'], usage['reserved'], usage['remaining']), (0, 0, 2))
 
     def test_ownership_revocation_and_public_task_isolation(self):
         jid=self.submit()
@@ -246,6 +428,17 @@ class ProductIntegrationTests(unittest.TestCase):
         try:
             status,raw=req('/v1/search',{'query':'q'},headers={'Idempotency-Key':'http-one'})
             self.assertEqual(status,202);jid=json.loads(raw)['id']
+            self.assertEqual(json.loads(raw)['poll_url'], '/v1/jobs/'+jid+'/status')
+            status,raw=req('/v1/jobs/'+jid+'/status')
+            self.assertEqual(status,200)
+            job=json.loads(raw)
+            self.assertEqual(job['status'],'queued')
+            self.assertFalse(job['result_ready'])
+            self.assertNotIn('data_url', job)
+            self.assertNotIn('export_url', job)
+            self.assertIsNone(job['deadline_at'])
+            self.assertIsNotNone(job['queue_expires_at'])
+            self.assertEqual(req('/v1/jobs/'+jid+'/status',key=self.other['api_key'])[0],404)
             self.assertEqual(req('/v1/jobs/'+jid,key=self.other['api_key'])[0],404)
             self.assertEqual(req('/v1/jobs/'+jid+'/export')[0],409)
             self.assertEqual(req('/v1/usage',headers={'X-Forwarded-For':'1.2.3.4','X-Forwarded-Proto':'http'})[0],403)
@@ -254,7 +447,18 @@ class ProductIntegrationTests(unittest.TestCase):
             self.assertEqual(req('/v1/search',{'query':'q'})[0],400)
             self.assertEqual(req('/api/collector-settings',{'continuous_enabled':True})[0],401)
             self.assertEqual(req('/api/stats')[0],410)
-            self.store.finish(jid,'succeeded',{'data':{'organic_results':[dict(title='=1+1',link='https://example.com')]},'fetched_at':'2026-10-27','provider':'test'})
+            self.store.finish(jid, 'succeeded', {
+                'fetched_at': '2026-10-27', 'provider': 'middle', 'readback_verified': True,
+                'middle_record': {'request_id': jid, 'occurrences': [
+                    {'title': '=1+1', 'ordinal': 1, 'url': {'original_url': 'https://example.com'}},
+                ]},
+            })
+            job = json.loads(req('/v1/jobs/'+jid+'/status')[1])
+            self.assertTrue(job['result_ready'])
+            self.assertEqual(job['data_url'], f'/v1/jobs/{jid}/data?field_contract=prd-v1')
+            self.assertEqual(job['export_url'], f'/v1/jobs/{jid}/export?profile=full&format=jsonl')
+            self.assertEqual(req(job['data_url'])[0], 200)
+            self.assertEqual(req(job['export_url'])[0], 200)
             status,raw=req('/v1/jobs/'+jid+'/export?format=csv');self.assertEqual(status,200);self.assertIn(b"'=1+1",raw)
             status,raw=req('/api/serp/requests');self.assertEqual(status,200)
         finally:server.shutdown();server.server_close();thread.join()

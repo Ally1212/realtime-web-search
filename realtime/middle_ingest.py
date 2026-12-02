@@ -113,10 +113,12 @@ def canonical_hash(value):
 
 
 def collector_capabilities(platform):
-    return ['identity', 'title', 'assets', 'condition:other'] if platform == 'google_images' else ['identity', 'title', 'condition:other'] if platform == 'google_trends' else ['identity', 'title']
+    from .image_collection_config import image_collection_enabled
+    images = platform == 'google_images' or platform == 'google_web' and image_collection_enabled()
+    return ['identity', 'title', 'assets', 'condition:other'] if images else ['identity', 'title', 'condition:other'] if platform == 'google_trends' else ['identity', 'title']
 
 
-def link_message(row, item, config, platform_task_id=None):
+def link_message(row, item, config, platform_task_id=None, *, search_snapshot=False):
     """A search observation with optional image assets; never invent article body."""
     url = (item.get('image_url') or item.get('link') or '') if row['source'] == 'google_images' else normalize_serp_url(item.get('normalized_link') or item.get('link') or '')
     if not public_serp_url(url):
@@ -141,13 +143,20 @@ def link_message(row, item, config, platform_task_id=None):
     identity = dict(version=LINK_EVENT_IDENTITY_VERSION, request_id=request_id,
                     source=row['source'], page=row['page'], url_id=digest,
                     platform_task_id=platform_task_id)
-    record_key = f'{config.whale_source_platform}:{LINK_EVENT_IDENTITY_VERSION}:{canonical_hash(identity)}'
     metadata['event_identity_version'] = LINK_EVENT_IDENTITY_VERSION
     content = dict(external_content_id='url:'+digest, content_type='search_result',
                    source_url=url, canonical_url=url, status='published')
     capabilities = ['identity']
     if item.get('title'):
         content['title'] = item['title']; capabilities.append('title')
+    if search_snapshot and row['source'] == 'google_web':
+        parts = (item.get('title'), urlsplit(url).hostname, item.get('snippet'))
+        if all(isinstance(part, str) and part.strip() for part in parts):
+            content.update(body_text='\n'.join(part.strip() for part in parts), body_format='plain')
+            metadata['text_role'] = 'serp_title_domain_snippet'
+            identity['text_role'] = metadata['text_role']
+            capabilities.append('body')
+    record_key = f'{config.whale_source_platform}:{LINK_EVENT_IDENTITY_VERSION}:{canonical_hash(identity)}'
     # A News date may be known; Web/Trends observation time is not publication time.
     published = item.get('date')
     if published:
@@ -191,8 +200,11 @@ def task_spec(task, config, *, source=None):
     from .middle_platform_client import SOURCE_PLATFORMS
     if SOURCE_PLATFORMS.get(source) != config.whale_source_platform:
         raise ValueError('来源与平台不匹配')
-    if set(task.get('required_capabilities') or []) - set(collector_capabilities(source)):
-        raise ValueError('任务要求超出当前采集模式能力，未启用正文')
+    capabilities = set(collector_capabilities(source))
+    if source == 'google_web':
+        capabilities.add('body')
+    if set(task.get('required_capabilities') or []) - capabilities:
+        raise ValueError('任务要求超出当前采集模式能力')
     from .middle_collector import live_payload
     p = live_payload(task.get('payload'), source=source)
     query = p['query']
@@ -240,14 +252,20 @@ def collector_endpoint(config):
 
 
 class WhaleLinkClient:
-    def __init__(self,config,session=None, *, source=None):
+    max_concurrency = 1
+
+    def __init__(self,config,session=None, *, source=None, search_snapshots=False):
         self.source=source or config.whale_source_platform
+        self.search_snapshots = search_snapshots
         self.config=config;self.session=session or requests.Session();self.agent_id=config.whale_agent_id
         self.base_url=collector_endpoint(config)
         if not config.whale_collector_api_key: raise ValueError('未配置 Whale Collector Key')
-    def post(self,path,payload):
+    def post(self,path,payload,*,ingest_class=None):
+        headers={'Authorization':'Bearer '+self.config.whale_collector_api_key}
+        if ingest_class is not None:
+            headers['X-Ingest-Class']=ingest_class
         r=self.session.post(self.base_url+path,json=payload,
-                            headers={'Authorization':'Bearer '+self.config.whale_collector_api_key},timeout=20,allow_redirects=False)
+                            headers=headers,timeout=20,allow_redirects=False)
         if r.status_code == 409:
             raise task_conflict(r)
         if not 200 <= r.status_code < 300:
@@ -255,11 +273,18 @@ class WhaleLinkClient:
             e.retry_after=r.headers.get('Retry-After');raise e
         return r.json()
     def register(self):
+        if self.source == 'google_images':
+            from .image_collection_config import require_image_collection
+            require_image_collection()
         types=[t for t in self.config.whale_supported_task_types if t in TASK_TYPES]
+        capabilities = collector_capabilities(self.source)
+        if self.search_snapshots and self.source == 'google_web' and 'body' not in capabilities:
+            capabilities.append('body')
         r=self.post('/v1/collectors/register',dict(name='Google SERP Link Collector',agent_type=self.config.whale_source_platform,
            runtime='python',version='serp-1',supported_platforms=[self.config.whale_source_platform],supported_task_types=types,
-           declared_capabilities=collector_capabilities(self.source),max_concurrency=1,current_load=0,
-           metadata={'mode':'middle_live_links','source_platform':self.config.whale_source_platform,'body':False}))
+           declared_capabilities=capabilities,max_concurrency=self.max_concurrency,current_load=0,
+           metadata={'mode':'middle_live_links','source_platform':self.config.whale_source_platform,
+                     'body':'body' in capabilities}))
         self.agent_id=str(r.get('agent_id') or (r.get('data') or {}).get('agent_id') or (r.get('agent') or {}).get('id') or self.agent_id)
     def heartbeat(self,load):return self.post('/v1/collectors/heartbeat',dict(agent_id=self.agent_id,current_load=load))
     def fail(self,task_id,message,retry=True):

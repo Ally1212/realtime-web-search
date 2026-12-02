@@ -14,6 +14,7 @@ from .insights import InsightService
 from .insights_core import InsightError, dumps
 from .insights_http import handle
 from .insights_source import SavedSearchSource
+from . import site_insights
 from .product import ProductError
 from .google_domain import DomainError
 
@@ -41,10 +42,15 @@ class InsightHandler(BaseHTTPRequestHandler):
     def execute(self,method):
         try:
             self.connection.settimeout(30)
-            if urlparse(self.path).path=='/health' and method=='GET':
+            path = urlparse(self.path).path
+            if path=='/health' and method=='GET':
                 self.send_json({'status':'ok','worker_alive':self.server.insights.thread.is_alive()});return
             if self.client_address[0] not in ('127.0.0.1','::1'):
                 raise InsightError('forbidden','仅接受本机反向代理',403)
+            if path.startswith(site_insights.PREFIX + '/'):
+                tenant = site_insights.authorize(self.headers, method)
+                handle(self, method, self.server.insights, tenant, site=True)
+                return
             auth=self.headers.get('Authorization','')
             account=self.server.source.store.authenticate(auth[7:] if auth.startswith('Bearer ') else '')
             handle(self,method,self.server.insights,str(account['id']))

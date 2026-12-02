@@ -13,3 +13,5 @@
 `openserp-google-diagnostics.patch` 增加仅在结果解析失败时启用的本地 HTML 快照，通过 `OPENSERP_DIAGNOSTIC_DIR` 开关控制；不包含代理/请求头。
 
 `openserp-google-ready-results.patch` 要求 Google 的宽泛结果容器包含 `h3`，排除只有分享按钮的初始搜索壳。真实失败 DOM 的旧容器匹配数为 1、结果标题数为 0，导致立即进入结果解析并失败；新选择器让已有的等待逻辑继续等待结果标题。配套 fixture 测试验证搜索壳不被当作结果，以及新布局文章结果仍可识别。是否提升搜索成功率仍需固定配置实测。
+
+`openserp-google-observed-url.patch` 在响应中提供搜索完成时观测到的 URL。先应用这个补丁，再应用 `openserp-google-realtime.patch`。指定 `google_realtime=true` 的 Google Web 请求使用浏览器渲染后的 DOM 批量解析，保留 PAA 节点，检测到验证码即终止。实时路径使用独立缓存键。是否达到真实时延要求仍需端到端实测。

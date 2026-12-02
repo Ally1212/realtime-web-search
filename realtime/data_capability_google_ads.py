@@ -16,6 +16,7 @@ from .data_capability_facts import VERSION,validate_result
 from .data_capability_jobs import amount,digest
 from .data_capability_serpapi import HTTPResult,SourceBill,retry_after,_redact
 from .product import ProductError
+from .search_budget import ERROR_CODES as SEARCH_BUDGET_ERRORS
 
 UTC=timezone.utc
 API='v26'
@@ -249,6 +250,8 @@ class GoogleAdsVolumeAdapter:
                     if not window.wait(e.retry_after,ctx.canceled,self._check):raise
                     self.validate_parameters(ctx.parameters)
         except SourceCallDeferred as e:raise SourceFailure('source_account_deferred',actual_cost='0',retry_after=e.retry_after) from None
+        except ProductError as e:
+            raise SourceFailure(e.code if e.code in SEARCH_BUDGET_ERRORS else 'source_not_admitted',actual_cost='0') from None
         except Exception:raise SourceFailure('source_not_admitted',actual_cost='0') from None
         requested=self._clock()
         try:reply=self._transport(sent,min(ctx.deadline,self._expires,self.scope.expires_at))

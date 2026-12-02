@@ -1,0 +1,112 @@
+--- a/core/common.go
++++ b/core/common.go
+@@ -122,7 +122,8 @@
+ 	// Ad reports whether the result is sponsored.
+ 	Ad bool `json:"ad"`
+ 	// Features carries extracted SERP modules alongside the legacy result stream.
+-	Features []SerpFeature `json:"-"`
++	Features          []SerpFeature `json:"-"`
++	ObservedSearchURL string        `json:"-"`
+ }
+ 
+ // DeduplicateResults removes items with duplicate URLs and returns a result set
+--- a/core/response.go
++++ b/core/response.go
+@@ -12,15 +12,20 @@
+ 
+ // ResponseMeta carries request-level metadata for observability and debugging.
+ type ResponseMeta struct {
+-	RequestID        string              `json:"request_id"`
+-	RequestedAt      string              `json:"requested_at"`
+-	TookMs           int64               `json:"took_ms"`
+-	EnginesResponded []string            `json:"engines_responded,omitempty"`
+-	EnginesFailed    []string            `json:"engines_failed"`
+-	EngineErrors     []EngineErrorDetail `json:"engine_errors,omitempty"`
+-	Version          string              `json:"version"`
++	RequestID         string              `json:"request_id"`
++	RequestedAt       string              `json:"requested_at"`
++	TookMs            int64               `json:"took_ms"`
++	EnginesResponded  []string            `json:"engines_responded,omitempty"`
++	EnginesFailed     []string            `json:"engines_failed"`
++	EngineErrors      []EngineErrorDetail `json:"engine_errors,omitempty"`
++	Version           string              `json:"version"`
++	SearchObservation *SearchObservation  `json:"search_observation,omitempty"`
+ }
+ 
++type SearchObservation struct {
++	FinalURL string `json:"final_url"`
++}
++
+ // EngineErrorDetail is a client-facing, sanitized per-engine failure summary.
+ type EngineErrorDetail struct {
+ 	Engine  string `json:"engine"`
+--- a/core/response_builder.go
++++ b/core/response_builder.go
+@@ -99,6 +99,9 @@
+ // AppendEnrichedSearchResult preserves the legacy results[] surface while
+ // copying any extracted SERP features onto the top-level feature surface.
+ func AppendEnrichedSearchResult(env *Envelope, raw SearchResult, ctx EnrichContext, extractedAt time.Time) {
++	if ctx.Engine == "google" && raw.ObservedSearchURL != "" {
++		env.Meta.SearchObservation = &SearchObservation{FinalURL: raw.ObservedSearchURL}
++	}
+ 	var sourceResultID string
+ 	if raw.URL != "" || raw.Title != "" || raw.Description != "" || raw.Rank != 0 {
+ 		result := EnrichResult(raw, ctx)
+--- a/google/search.go
++++ b/google/search.go
+@@ -491,6 +491,11 @@
+ 	if query.Features {
+ 		deduped = core.AttachFeaturesToFirstResult(deduped, extractGoogleFeaturesFromPage(ctx, page))
+ 	}
++	if info, infoErr := page.Info(); infoErr == nil {
++		for index := range deduped {
++			deduped[index].ObservedSearchURL = info.URL
++		}
++	}
+ 	return deduped, nil
+ }
+ 
+--- a/google/search_raw.go
++++ b/google/search_raw.go
+@@ -232,5 +232,10 @@
+ 		fmt.Sprintf("Google Raw results : %v", parsedResults),
+ 	)
+ 
++	if res.Request != nil && res.Request.URL != nil {
++		for index := range parsedResults {
++			parsedResults[index].ObservedSearchURL = res.Request.URL.String()
++		}
++	}
+ 	return core.StripResultFeatures(parsedResults, query.Features), nil
+ }
+--- /dev/null
++++ b/core/search_observation_test.go
+@@ -0,0 +1,28 @@
++package core
++
++import (
++	"encoding/json"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestSearchObservationUsesObservedURLNotRequestedRegion(t *testing.T) {
++	query := Query{Text: "battery", Region: "US", LangCode: "en"}
++	envelope := NewEnvelope(query, "request", time.Now(), []string{"google"})
++	context := EnrichContext{Engine: "google", Query: query}
++	result := SearchResult{URL: "https://example.com", Title: "Battery", Rank: 1}
++	AppendEnrichedSearchResult(envelope, result, context, time.Now())
++	if envelope.Meta.SearchObservation != nil {
++		t.Fatal("requested region must not create a search observation")
++	}
++	result.ObservedSearchURL = "https://www.google.com.hk/search?q=battery&gl=us&hl=en"
++	AppendEnrichedSearchResult(envelope, result, context, time.Now())
++	if envelope.Meta.SearchObservation == nil || envelope.Meta.SearchObservation.FinalURL != result.ObservedSearchURL {
++		t.Fatal("final search URL must preserve observed region drift")
++	}
++	encoded, err := json.Marshal(result)
++	if err != nil || strings.Contains(string(encoded), "ObservedSearchURL") {
++		t.Fatal("internal observation must not leak into result items")
++	}
++}

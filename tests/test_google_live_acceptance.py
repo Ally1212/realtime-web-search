@@ -76,7 +76,7 @@ class DirectMultiPageTests(unittest.TestCase):
         with patch('realtime.middle_direct.task_spec', return_value=dict(keywords=['battery'],
                    sources=['google_web'], options={}, google_pages=2, max_items=2, max_duration_minutes=5)), \
              patch('realtime.serp_worker.run_serp_campaign') as collect, \
-             patch('realtime.customer_data.project', side_effect=lambda raw: dict(page=raw['page'])), \
+             patch('realtime.customer_data.project', side_effect=lambda raw: dict(page=raw['page'], occurrences=[])), \
              patch('realtime.middle_direct.link_message', return_value=('key', dict(discovery={}))), \
              patch('realtime.middle_live_runtime.bind_live_observation', side_effect=lambda message, **kw: dict(message, record=kw['record'])):
             messages = runner.collect(state)
@@ -262,7 +262,7 @@ class DeadlineCoverageTests(unittest.TestCase):
 
 
 class AllFailedCollectionTests(unittest.TestCase):
-    def test_all_failed_pages_cannot_complete_as_successful_empty(self):
+    def test_blocked_first_page_cannot_be_replaced_by_a_saved_later_page(self):
         from unittest.mock import MagicMock, Mock, patch
         from realtime.middle_direct import DirectTasks
         runner = object.__new__(DirectTasks)
@@ -270,13 +270,15 @@ class AllFailedCollectionTests(unittest.TestCase):
         runner.config, runner.base, runner.save = Config(), MagicMock(), Mock()
         runner.collector = Mock(agent_id='agent')
         runner.base.connect.return_value.__enter__.return_value.execute.return_value.fetchall.return_value = [
-            dict(page=1, classification='rate_limited', response={})]
+            dict(page=1, classification='captcha', http_status=429, error_code='google_captcha', response={}),
+            dict(page=2, classification='results', response={'organic_results': [{'link': 'https://example.org/'}]})]
         state = dict(campaign_id='campaign', task=dict(id='task', payload=dict(query='battery')))
         with patch('realtime.middle_direct.task_spec', return_value=dict(keywords=['battery'],
-                   sources=['google_web'], options={}, google_pages=1, max_items=10, max_duration_minutes=5)), \
-             patch('realtime.serp_worker.run_serp_campaign', return_value=()) as collect, self.assertRaisesRegex(ValueError, 'successful'):
+                   sources=['google_web'], options={}, google_pages=2, max_items=10, max_duration_minutes=5)), \
+             patch('realtime.serp_worker.run_serp_campaign', return_value=()) as collect, self.assertRaises(ValueError) as failure:
             runner.collect(state)
-        collect.assert_called_once()
+        self.assertEqual(failure.exception.code, 'serp_page1_blocked')
+        collect.assert_not_called()
 
 
 class MultiPageExportTests(unittest.TestCase):

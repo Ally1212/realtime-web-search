@@ -1,0 +1,320 @@
+--- a/core/common.go
++++ b/core/common.go
+@@ -281,7 +281,8 @@
+ 	// people-also-ask, related searches) on the browser Search path when
+ 	// supported by the engine. Such entries may be returned with non-positive
+ 	// internal rank values.
+-	Features bool
++	Features       bool
++	GoogleRealtime bool
+ 	// Extract fetches and embeds cleaned target-page content for top results.
+ 	Extract bool
+ 	// ExtractTop limits how many top results are enriched when Extract is true.
+@@ -395,6 +396,10 @@
+ 	if err != nil {
+ 		return errInvalidParam(fmt.Sprintf("features: %v", err))
+ 	}
++	searchQuery.GoogleRealtime, err = strconv.ParseBool(reqCtx.Query("google_realtime", "false"))
++	if err != nil {
++		return errInvalidParam(fmt.Sprintf("google_realtime: %v", err))
++	}
+ 	// extract is a unified bool-or-int knob: extract=0/false disables, extract=N
+ 	// (or true/1) extracts the top N results. The tuning params extract_mode and
+ 	// min_runes also imply extraction (extract=0 still overrides them). The
+--- a/core/cache.go
++++ b/core/cache.go
+@@ -55,6 +55,9 @@
+ 		class,
+ 		provider,
+ 	)
++	if q.GoogleRealtime {
++		raw += "|google_realtime"
++	}
+ 	hash := sha256.Sum256([]byte(raw))
+ 	return hex.EncodeToString(hash[:])
+ }
+--- a/google/search.go
++++ b/google/search.go
+@@ -242,6 +242,9 @@
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if query.GoogleRealtime {
++		return gogl.searchRealtime(ctx, url, query)
++	}
+ 	page, err := gogl.Navigate(ctx, url)
+ 	if err != nil {
+ 		return nil, err
+--- /dev/null
++++ b/google/search_realtime.go
+@@ -0,0 +1,128 @@
++package google
++
++import (
++	"context"
++	"errors"
++	"net/url"
++	"strings"
++	"time"
++
++	"github.com/PuerkitoBio/goquery"
++	"github.com/go-rod/rod/lib/cdp"
++	"github.com/go-rod/rod/lib/proto"
++	"github.com/karust/openserp/core"
++)
++
++var errReplacedRealtimeDocument = &cdp.Error{Code: -32000, Message: "Could not find node with given id"}
++
++func (gogl *Google) searchRealtime(ctx context.Context, target string, query core.Query) ([]core.SearchResult, error) {
++	started := time.Now()
++	browser := gogl.Browser
++	browser.WaitLoadTime = 500 * time.Millisecond
++	browser.WaitRequests = false
++	page, err := browser.Navigate(ctx, target)
++	core.WithRequest(ctx).WithField("elapsed_ms", time.Since(started).Milliseconds()).Info("Realtime Google navigation finished")
++	if err != nil {
++		return nil, err
++	}
++	defer func() {
++		core.WithRequest(ctx).WithField("elapsed_ms", time.Since(started).Milliseconds()).Info("Realtime Google closing page")
++		gogl.close(ctx, page)
++		core.WithRequest(ctx).WithField("elapsed_ms", time.Since(started).Milliseconds()).Info("Realtime Google closed page")
++	}()
++	snapshotCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
++	defer cancel()
++	snapshotPage := page.Context(snapshotCtx)
++	for {
++		results, err := readRealtimePage(snapshotPage, query)
++		core.WithRequest(ctx).WithField("elapsed_ms", time.Since(started).Milliseconds()).Info("Realtime Google snapshot attempted")
++		if !errors.Is(err, core.ErrSearchTimeout) {
++			if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
++				return nil, core.ErrSearchTimeout
++			}
++			return results, err
++		}
++		if err := core.SleepContext(snapshotCtx, 120*time.Millisecond); err != nil {
++			if ctx.Err() != nil {
++				return nil, ctx.Err()
++			}
++			return nil, core.ErrSearchTimeout
++		}
++	}
++}
++
++type realtimePage interface {
++	proto.Client
++	GetContext() context.Context
++}
++
++func readRealtimePage(page realtimePage, query core.Query) ([]core.SearchResult, error) {
++	target := proto.TargetGetTargetInfo{}
++	info, err := target.Call(page)
++	if err != nil {
++		return nil, err
++	}
++	if isGoogleSorryURL(info.TargetInfo.URL) {
++		return nil, core.ErrCaptcha
++	}
++	root, err := (proto.DOMGetDocument{}).Call(page)
++	if err != nil {
++		return nil, err
++	}
++	html, err := (proto.DOMGetOuterHTML{NodeID: root.Root.NodeID}).Call(page)
++	if err != nil {
++		if errors.Is(err, errReplacedRealtimeDocument) {
++			return nil, core.ErrSearchTimeout
++		}
++		return nil, err
++	}
++	core.WithRequest(page.GetContext()).WithField("html_bytes", len(html.OuterHTML)).Info("Realtime Google DOM captured")
++	doc, err := goquery.NewDocumentFromReader(strings.NewReader(html.OuterHTML))
++	if err != nil {
++		return nil, err
++	}
++	final, err := target.Call(page)
++	if err != nil {
++		return nil, err
++	}
++	if final.TargetInfo.URL != info.TargetInfo.URL {
++		if isGoogleSorryURL(final.TargetInfo.URL) {
++			return nil, core.ErrCaptcha
++		}
++		return nil, core.ErrSearchTimeout
++	}
++	return parseRealtimeSnapshot(doc, final.TargetInfo.URL, query)
++}
++
++func parseRealtimeSnapshot(doc *goquery.Document, observedURL string, query core.Query) ([]core.SearchResult, error) {
++	if err := classifyGoogleDocument(doc); err != nil {
++		if errors.Is(err, core.ErrEmptyResult) {
++			return nil, nil
++		}
++		return nil, err
++	}
++	observed, err := url.Parse(observedURL)
++	if err != nil {
++		return nil, err
++	}
++	results := parseGoogleDocument(doc)
++	hasOrganic := false
++	for index := range results {
++		item := &results[index]
++		if reference, err := url.Parse(item.URL); err == nil && item.URL != "" && !reference.IsAbs() {
++			item.URL = observed.ResolveReference(reference).String()
++		}
++		if item.URL != "" && !item.Ad {
++			hasOrganic = true
++			item.Rank += query.Start
++		}
++		if item.AbsoluteRank > 0 {
++			item.AbsoluteRank += query.Start
++		}
++		item.ObservedSearchURL = observedURL
++	}
++	if !hasOrganic {
++		return nil, core.ErrSearchTimeout
++	}
++	return core.StripResultFeatures(results, query.Features), nil
++}
+--- /dev/null
++++ b/google/search_realtime_test.go
+@@ -0,0 +1,96 @@
++package google
++
++import (
++	"context"
++	"errors"
++	"strings"
++	"testing"
++
++	"github.com/PuerkitoBio/goquery"
++	"github.com/go-rod/rod/lib/cdp"
++	"github.com/karust/openserp/core"
++)
++
++type replacedRealtimeDocument struct {
++	ctx       context.Context
++	readError error
++}
++
++func (page replacedRealtimeDocument) GetContext() context.Context { return page.ctx }
++
++func (page replacedRealtimeDocument) Call(ctx context.Context, _, method string, _ interface{}) ([]byte, error) {
++	if err := ctx.Err(); err != nil {
++		if method != "Target.getTargetInfo" {
++			return nil, errors.New("target info call did not observe the deadline")
++		}
++		return nil, err
++	}
++	switch method {
++	case "Target.getTargetInfo":
++		return []byte(`{"targetInfo":{"url":"https://www.google.com/search?q=battery"}}`), nil
++	case "DOM.getDocument":
++		return []byte(`{"root":{"nodeId":1}}`), nil
++	case "DOM.getOuterHTML":
++		return nil, page.readError
++	default:
++		return nil, errors.New("unexpected CDP method")
++	}
++}
++
++func TestRealtimeSnapshotUsesThePageDeadlineForTargetInfo(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	cancel()
++	page := replacedRealtimeDocument{ctx: ctx}
++	if _, err := readRealtimePage(page, core.Query{}); !errors.Is(err, context.Canceled) {
++		t.Fatalf("cancelled snapshot returned %v", err)
++	}
++}
++
++func TestRealtimeSnapshotRetriesOnlyReplacedDocument(t *testing.T) {
++	replaced := &cdp.Error{Code: -32000, Message: "Could not find node with given id"}
++	if results, err := readRealtimePage(replacedRealtimeDocument{context.Background(), replaced}, core.Query{}); len(results) != 0 ||
++		!errors.Is(err, core.ErrSearchTimeout) {
++		t.Fatalf("replaced document produced results=%v, err=%v", results, err)
++	}
++	other := &cdp.Error{Code: -32000, Message: "unrelated inspector failure"}
++	if _, err := readRealtimePage(replacedRealtimeDocument{context.Background(), other}, core.Query{}); err != other {
++		t.Fatalf("unrelated inspector error was changed: %v", err)
++	}
++}
++
++func TestRealtimeSnapshotRetainsOrganicAndPAA(t *testing.T) {
++	doc, err := goquery.NewDocumentFromReader(strings.NewReader(`
++		<div class="tF2Cxc"><a href="/goto?token=fixture"><h3>Battery</h3></a>
++		<div class="VwiC3b">A real snippet.</div></div>
++		<div data-initq="battery"><div data-q="How long do batteries last?">Question</div></div>`))
++	if err != nil {
++		t.Fatal(err)
++	}
++	const observed = "https://www.google.com/search?q=battery&gl=us&hl=en&start=10"
++	results, err := parseRealtimeSnapshot(doc, observed, core.Query{Start: 10, Features: true})
++	if err != nil || len(results) != 1 {
++		t.Fatalf("results = %v, err = %v", results, err)
++	}
++	result := results[0]
++	if result.Rank != 11 || result.AbsoluteRank != 11 || result.Title != "Battery" ||
++		result.Description != "A real snippet." || result.ObservedSearchURL != observed ||
++		result.URL != "https://www.google.com/goto?token=fixture" {
++		t.Fatalf("unexpected organic result: %+v", result)
++	}
++	if len(result.Features) != 1 || result.Features[0].Type != core.ResultTypePeopleAlsoAsk {
++		t.Fatalf("expected PAA from the original document, got %+v", result.Features)
++	}
++}
++
++func TestRealtimeSnapshotRejectsCaptchaEvenWithOrganicMarkup(t *testing.T) {
++	doc, err := goquery.NewDocumentFromReader(strings.NewReader(`
++		<form id="captcha-form"></form>
++		<div class="tF2Cxc"><a href="https://example.org/battery"><h3>Battery</h3></a></div>`))
++	if err != nil {
++		t.Fatal(err)
++	}
++	results, err := parseRealtimeSnapshot(doc, "https://www.google.com/search?q=battery", core.Query{})
++	if !errors.Is(err, core.ErrCaptcha) || len(results) != 0 {
++		t.Fatalf("challenge returned %v, err = %v", results, err)
++	}
++}
+--- /dev/null
++++ b/core/google_realtime_test.go
+@@ -0,0 +1,40 @@
++package core
++
++import (
++	"context"
++	"net/http"
++	"testing"
++)
++
++func TestGoogleRealtimeQueryAndCacheIsolation(t *testing.T) {
++	for _, realtime := range []bool{false, true} {
++		engine := &engineMock{name: "google", initialized: true}
++		engine.searchFn = func(_ context.Context, query Query) ([]SearchResult, error) {
++			if query.GoogleRealtime != realtime {
++				t.Errorf("GoogleRealtime = %v, want %v", query.GoogleRealtime, realtime)
++			}
++			return []SearchResult{{Rank: 1, URL: "https://example.org", Title: "Observed"}}, nil
++		}
++		server := NewServerWithOptions("127.0.0.1", 7070, DefaultServerOptions(), engine)
++		path := "/google/search?text=battery"
++		if realtime {
++			path += "&google_realtime=true"
++		}
++		response := request(t, server, path)
++		if response.StatusCode != http.StatusOK {
++			t.Fatalf("status = %d", response.StatusCode)
++		}
++		response.Body.Close()
++		response = request(t, server, "/google/search?text=battery&google_realtime=invalid")
++		if response.StatusCode != http.StatusBadRequest {
++			t.Fatalf("invalid realtime flag returned %d", response.StatusCode)
++		}
++		response.Body.Close()
++	}
++	query := Query{Text: "battery", Region: "US", LangCode: "EN", Limit: 10}
++	ordinary := BuildCacheKey("google", "search", query)
++	query.GoogleRealtime = true
++	if ordinary == BuildCacheKey("google", "search", query) {
++		t.Fatal("realtime query reused an ordinary cache identity")
++	}
++}

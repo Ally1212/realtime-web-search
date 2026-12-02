@@ -1,0 +1,53 @@
+x-keyword-base: &keyword-base
+    image: ${MARSYOO_KEYWORD_IMAGE:?set the frozen collector image}
+    entrypoint: [python, -m, realtime.middle_keyword_runtime]
+    working_dir: /app
+    user: ${MARSYOO_KEYWORD_UID_GID:?set the release owner uid and gid}
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+    restart: unless-stopped
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    cpus: 0.5
+    pids_limit: 64
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "2"
+
+services:
+  google-web-keyword:
+    <<: *keyword-base
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      PROXY_CACHE_DIR: /app/keyword-proxies
+    env_file: [./private/web-backend.env, ./private/web.env]
+    networks: [default, collector]
+    volumes:
+      - ./realtime:/app/realtime:ro
+      - ./state/web:/app/keyword-state
+      - ./private/web:/app/keyword-private:ro
+      - /var/lib/searchflow-keyword-proxies:/app/keyword-proxies:ro
+  google-news-keyword:
+    <<: *keyword-base
+    env_file: ./private/news.env
+    volumes:
+      - ./realtime:/app/realtime:ro
+      - ./state/news:/app/keyword-state
+      - ./private/news:/app/keyword-private:ro
+  google-trends-keyword:
+    <<: *keyword-base
+    env_file: ./private/trends.env
+    volumes:
+      - ./realtime:/app/realtime:ro
+      - ./state/trends:/app/keyword-state
+      - ./private/trends:/app/keyword-private:ro
+
+networks:
+  collector:
+    external: true
+    name: realtime-web-search-openserp_default

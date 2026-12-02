@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import base64
 import concurrent.futures
+from contextlib import nullcontext
 import hashlib
 import re
 import json
@@ -40,11 +41,13 @@ class SearchResult:
 
 
 class GoogleBlocked(RuntimeError):
-    def __init__(self, reason: str, status: int | None = None, *, captcha: bool = False):
+    def __init__(self, reason: str, status: int | None = None, *, captcha: bool = False,
+                 retry_after: float | None = None):
         super().__init__(reason)
         self.reason = reason
         self.status = status
         self.captcha = captcha
+        self.retry_after = retry_after
 
 
 class ProviderCooldownRegistry:
@@ -131,6 +134,8 @@ class SearchDiscovery:
         serp_features_enabled: bool = False,
         validate_target_dns: bool = True,
         auxiliary_audit_recorder: Callable[..., None] | None = None,
+        search_budget=None,
+        search_budget_owner_ref: str = 'operator-diagnostic',
         proxy_provider_attempts: int = 1,
         max_curl_sessions: int = 24,
         provider_cooldowns: ProviderCooldownRegistry | None = None,
@@ -146,6 +151,8 @@ class SearchDiscovery:
         self.language = language if language in {"en", "zh"} else "en"
         self.locale = "zh-CN" if self.language == "zh" else "en-SG"
         self.should_continue = None
+        self.search_budget = search_budget
+        self.search_budget_owner_ref = search_budget_owner_ref
         self.serp_cache_campaign_id = None
         self.global_limiter = _discovery_limiter(global_concurrency)
         self.query_concurrency = max(1, query_concurrency)
@@ -207,6 +214,8 @@ class SearchDiscovery:
             google_serp_evidence_dir=google_serp_evidence_dir,
             max_curl_sessions=max_curl_sessions,
         )
+        self.transport.search_budget = search_budget
+        self.transport.search_budget_owner_ref = search_budget_owner_ref
         self.serp_attempt_recorder = serp_attempt_recorder
         self.serp_response_recorder = serp_response_recorder
         self.auxiliary_audit = DiscoveryAudit(auxiliary_audit_recorder)
@@ -374,6 +383,13 @@ class SearchDiscovery:
         for profile in profiles:
             if not profile:
                 continue
+            verified = {}
+            if provider == 'openserp' and getattr(self.transport, 'require_locale_evidence', False):
+                from .google_serp_egress import verified_proxy_keys
+                keys = verified_proxy_keys(self.proxy_pool, profile, self.transport.region)
+                if not keys:
+                    raise GoogleBlocked('serp_locale_unverified')
+                verified['eligible_keys'] = keys
             available = self.proxy_pool.available_count(
                 profile, "www.google.com", protocols=protocols,
             )
@@ -381,7 +397,7 @@ class SearchDiscovery:
                 selected = self.proxy_pool.choose(
                     profile, "www.google.com", sticky_seconds=self.proxy_sticky_seconds,
                     sticky_key=affinity_key or f"google:{threading.get_ident()}", full_pool=True,
-                    protocols=protocols,
+                    protocols=protocols, **verified,
                 )
                 if not selected:
                     break
@@ -423,6 +439,9 @@ class SearchDiscovery:
     def _error_code(exc: Exception) -> str:
         if isinstance(exc, GoogleBlocked):
             return exc.reason
+        from .search_budget import ERROR_CODES
+        if getattr(exc, 'code', None) in ERROR_CODES:
+            return exc.code
         name = type(exc).__name__.lower()
         if "timeout" in name or getattr(exc, "code", None) == 28:
             return "google_timeout"
@@ -431,6 +450,10 @@ class SearchDiscovery:
         return "google_transport_error"
 
     def _attempt(self, provider: str, query: str, page: int, *, vertical: str = "web") -> list[SearchResult]:
+        if vertical == 'images':
+            from .image_collection_config import IMAGE_RETIRED_CODE, image_collection_enabled
+            if not image_collection_enabled():
+                raise GoogleBlocked(IMAGE_RETIRED_CODE)
         if self.should_continue and not self.should_continue():
             raise GoogleBlocked("campaign_inactive")
         cutoff_at = getattr(self, 'live_collection_stop_at', None) if vertical == 'web' else None
@@ -489,20 +512,23 @@ class SearchDiscovery:
                 requested_at = datetime.now(timezone.utc).isoformat()
                 if vertical == 'images':
                     from .google_images import fetch_page
-                    results = fetch_page(self.transport, query, page, proxy_url, proxy_key)
+                    from .image_collection_config import DEFAULT_IMAGE_LIMIT
+                    limit = self.task_options.get('image_max_items', DEFAULT_IMAGE_LIMIT)
+                    results = fetch_page(self.transport, query, page, proxy_url, proxy_key, limit=limit)
                 else:
-                    timeout = self.transport.openserp_request_timeout_seconds if cutoff_at is not None else None
-                    if timeout is not None:
-                        self.transport.openserp_request_timeout_seconds = min(timeout, max(.01, cutoff_at-time.time()))
-                    try:
-                        results = self.transport.fetch(provider, query, page, proxy_url, proxy_key=proxy_key)
-                    finally:
-                        if timeout is not None:
-                            self.transport.openserp_request_timeout_seconds = timeout
+                    results = self.transport.fetch(provider, query, page, proxy_url, proxy_key=proxy_key,
+                                                   collection_stop_at=cutoff_at)
             return results
         except Exception as exc:
             failure = exc
-            raise GoogleBlocked(self._error_code(exc), captcha=isinstance(exc, GoogleBlocked) and exc.captcha) from None
+            response = getattr(self.transport, 'last_serp_response', None)
+            limit = response.get('web_rate_limit') if isinstance(response, dict) else None
+            retry_after = limit.get('retry_at') if isinstance(limit, dict) else None
+            raise GoogleBlocked(
+                self._error_code(exc),
+                captcha=isinstance(exc, GoogleBlocked) and exc.captcha,
+                retry_after=retry_after if isinstance(retry_after, (int, float)) else None,
+            ) from None
         finally:
             received_at = datetime.now(timezone.utc).isoformat()
             elapsed = time.monotonic() - started
@@ -690,6 +716,14 @@ class SearchDiscovery:
                         break
                     except GoogleBlocked as exc:
                         errors.append(exc)
+                        if page == 1 and getattr(self, 'require_web_first_page', False):
+                            from .live_collection import WEB_FIRST_PAGE_FAILURE_CODES
+                            if exc.captcha or exc.reason in WEB_FIRST_PAGE_FAILURE_CODES:
+                                raise
+                        if getattr(self, 'live_collection_stop_at', None) is not None:
+                            from .live_collection import WEB_ACCESS_BLOCK_CODES
+                            if exc.reason in WEB_ACCESS_BLOCK_CODES or exc.captcha:
+                                raise
                         if exc.reason == "google_web_circuit_open":
                             raise
                         if exc.reason == "google_proxy_unavailable":
@@ -746,8 +780,12 @@ class SearchDiscovery:
                     break
                 if page in getattr(self, 'completed_web_pages', ()):
                     continue
+                require_first_page = page == 1 and getattr(self, 'require_web_first_page', False)
                 try:
                     page_results = self._discover_google_page(query, page)
+                    if require_first_page and not page_results:
+                        from .live_collection import WEB_FIRST_PAGE_BLOCKED
+                        raise GoogleBlocked(WEB_FIRST_PAGE_BLOCKED)
                     for result in page_results:
                         found.setdefault(result.url, result)
                     novel = (
@@ -779,6 +817,14 @@ class SearchDiscovery:
                         except Exception as frontier_exc:
                             errors.append(f"google frontier release {type(frontier_exc).__name__}")
                     if getattr(self, 'continue_on_page_error', False) and not batch:
+                        if require_first_page:
+                            from .live_collection import WEB_FIRST_PAGE_FAILURE_CODES
+                            if (getattr(self.transport, 'require_locale_evidence', False)
+                                    or reason in WEB_FIRST_PAGE_FAILURE_CODES
+                                    or (isinstance(exc, GoogleBlocked) and exc.captcha)):
+                                break
+                        if reason == 'google_http_429' and getattr(self, 'live_collection_stop_at', None) is not None:
+                            break
                         if (reason in ('google_proxy_unavailable', 'google_web_circuit_open', 'google_web_rate_wait',
                                        'google_provider_cooling', 'openserp_unavailable', 'google_query_inflight',
                                        'search_deadline_exceeded')
@@ -844,7 +890,12 @@ class SearchDiscovery:
         try:
             if audit:
                 audit['attempted'] = True
-            response = getattr(self._general_session(), method)(url, **kwargs)
+            channel = ('google_news_resolve' if domain == 'news.google.com' and method == 'post' else
+                       'google_news' if domain == 'news.google.com' else
+                       'google_trends' if domain == 'trends.google.com' else 'unapproved_search_auxiliary')
+            with (self.search_budget.call(channel, 'google_http', self.search_budget_owner_ref)
+                  if self.search_budget is not None else nullcontext()):
+                response = getattr(self._general_session(), method)(url, **kwargs)
         except requests.RequestException:
             if selected and report_transport_failure:
                 self.proxy_pool.report(selected[1], domain, failed=True)

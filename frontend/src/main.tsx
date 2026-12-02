@@ -40,10 +40,17 @@ function Navigation() {
 }
 function DataFlow() {
   const diagram=useRef<HTMLDivElement>(null);
+  const animation=useRef<SVGSVGElement>(null);
   const [size,setSize]=useState({w:1000,h:312});
   const [motion,setMotion]=useState(()=>!matchMedia('(prefers-reduced-motion: reduce)').matches);
+  const [paused,setPaused]=useState(false);
   useEffect(()=>{const el=diagram.current;if(!el)return;const update=()=>{const r=el.getBoundingClientRect();if(r.width>0)setSize({w:r.width,h:r.height})};const observer=new ResizeObserver(update);observer.observe(el);update();return()=>observer.disconnect()},[]);
   useEffect(()=>{const media=matchMedia('(prefers-reduced-motion: reduce)');const update=()=>setMotion(!media.matches);media.addEventListener('change',update);return()=>media.removeEventListener('change',update)},[]);
+  useEffect(()=>{
+    const svg=animation.current;
+    if(paused)svg?.pauseAnimations();
+    else svg?.unpauseAnimations();
+  },[paused]);
   const sources=[{id:'google_web',name:'Google Search',short:'Search'},{id:'google_news',name:'Google News',short:'News'},{id:'google_images',name:'Google Images',short:'Images'},{id:'google_trends',name:'Google Trends',short:'Trends'},{id:'google_maps',name:'Google Maps',short:'Maps'}];
   const logo=(id:string)=>(JSON.parse(byId('sfSourceData')?.textContent||'[]') as Source[]).find(source=>source.id===id)?.logo;
   const mobile=size.w<700,w=size.w,h=size.h;
@@ -54,15 +61,33 @@ function DataFlow() {
   const points=sources.map((_,i)=>({x:mobile?w*(i+.5)/5:w*.5,y:mobile?212:40+i*58}));
   const curve=(a:{x:number,y:number},b:{x:number,y:number})=>mobile?`M ${a.x} ${a.y} C ${a.x} ${(a.y+b.y)/2} ${b.x} ${(a.y+b.y)/2} ${b.x} ${b.y}`:`M ${a.x} ${a.y} C ${(a.x+b.x)/2} ${a.y} ${(a.x+b.x)/2} ${b.y} ${b.x} ${b.y}`;
   const paths=[{d:curve(request,collector),begin:.05,dur:1},...points.map((p,i)=>({d:curve(collector,p),begin:1+i*.12,dur:1.6})),...points.map((p,i)=>({d:curve(p,middle),begin:2.6+i*.12,dur:1.6})),{d:curve(middle,result),begin:4.8,dur:1}];
+  const cycle=6.6;
+  // The second packet stays visible while the first crosses a node or starts its next loop.
+  const packetOffsets=[0,-2.4];
   const stage=(point:{x:number,y:number},name:string,Icon:typeof RiSearchLine,detail:string)=><div className="sf-route-stage" style={{left:point.x,top:point.y}}><span><Icon/></span><strong>{name}</strong><small>{detail}</small></div>;
   return <div className="sf-flow sf-route-flow"><div className="sf-flow-head"><div><span className="sf-eyebrow">SEARCHFLOW WORKSPACE</span><h2>从请求到数据，一条完整链路</h2><p>采集器按来源获取数据，汇总到中台，再返回结果。</p></div></div>
     <div ref={diagram} className="sf-route-diagram" role="img" aria-label="目标流程示意：用户请求进入采集器，采集器访问五种 Google 来源，结果汇总至数据中台，再返回用户。当前仅 Google Web 已接通中台，其余来源独立返回。">
-      <svg className="sf-route-svg" viewBox={`0 0 ${w} ${h}`} aria-hidden="true">{paths.map((path,i)=><g key={i}><path id={'sfRoute'+i} d={path.d}/>{motion&&<circle className="sf-route-dot" r="3.2"><animateMotion dur="6.6s" keyTimes={`0;${path.begin/6.6};${(path.begin+path.dur)/6.6};1`} keyPoints="0;0;1;1" calcMode="linear" repeatCount="indefinite"><mpath href={'#sfRoute'+i}/></animateMotion><animate attributeName="opacity" values="0;0;1;1;0;0" keyTimes={`0;${path.begin/6.6};${(path.begin+.01)/6.6};${(path.begin+path.dur-.01)/6.6};${(path.begin+path.dur)/6.6};1`} dur="6.6s" repeatCount="indefinite"/></circle>}</g>)}</svg>
+      <svg ref={animation} className="sf-route-svg" viewBox={`0 0 ${w} ${h}`} aria-hidden="true">
+        {paths.map(({d,begin,dur},i)=>{
+          const end=begin+dur;
+          return <g key={i}>
+            <path id={'sfRoute'+i} d={d}/>
+            {motion&&packetOffsets.map(offset=><circle key={offset} className="sf-route-dot" r="3.2" opacity="0">
+              <animateMotion begin={offset+'s'} dur={cycle+'s'} keyTimes={`0;${begin/cycle};${end/cycle};1`}
+                keyPoints="0;0;1;1" calcMode="linear" repeatCount="indefinite"><mpath href={'#sfRoute'+i}/></animateMotion>
+              <animate begin={offset+'s'} dur={cycle+'s'} attributeName="opacity" values="0;0;1;1;0;0"
+                keyTimes={`0;${begin/cycle};${(begin+.01)/cycle};${(end-.01)/cycle};${end/cycle};1`} repeatCount="indefinite"/>
+            </circle>)}
+          </g>;
+        })}
+      </svg>
       {stage(request,'发出请求',RiSearchLine,'关键词 · 地区')}{stage(collector,'采集器',RiStackLine,'按来源采集')}
       {points.map((point,i)=><div key={sources[i].id} className="sf-route-source" style={{left:point.x,top:point.y,width:mobile?w/5-4:154}}>{logo(sources[i].id)&&<img src={logo(sources[i].id)} alt=""/>}<strong>{mobile?sources[i].short:sources[i].name}</strong></div>)}
       {stage(middle,'数据中台',RiDatabase2Line,'汇总 · 存储')}{stage(result,'返回结果',RiDownload2Line,'CSV / JSONL')}
     </div>
-    <div className="sf-flow-foot"><span><i/>目标流程示意</span><span>Web 已经中台返回；News、Images、Trends、Maps 当前独立返回，中台汇总待接入。</span></div>
+    <div className="sf-flow-foot"><span><i/>目标流程示意</span>{motion&&
+      <Button variant="secondary" size="small" onClick={()=>setPaused(!paused)}>{paused?'播放流程动画':'暂停流程动画'}</Button>}
+      <span>Web 已经中台返回；News、Images、Trends、Maps 当前独立返回，中台汇总待接入。</span></div>
   </div>;
 }
 

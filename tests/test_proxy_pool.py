@@ -31,6 +31,18 @@ class ProxyApiTests(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
 
+    def test_eligible_country_keys_override_sticky_proxy_and_exclude_unknown_exits(self):
+        records = [ProxyRecord('192.0.2.1', 8080, 'http'), ProxyRecord('192.0.2.2', 8080, 'http')]
+        directory = self.tmp.name
+        ProxyCache(Path(directory)).publish('private', records, None)
+        pool = ProxyPool(config(directory))
+        with patch.object(ProxyRecord, 'fresh', return_value=True):
+            first = pool.choose('private', 'google.com', sticky_key='same', sticky_seconds=300)
+            allowed = {record.key for record in records} - {first[1]}
+            second = pool.choose('private', 'google.com', sticky_key='same', eligible_keys=allowed)
+            self.assertIn(second[1], allowed)
+            self.assertIsNone(pool.choose('private', 'google.com', sticky_key='same', eligible_keys=set()))
+
     def test_proxy_relay_ports_are_unique_stable_and_support_socks(self):
         records = [
             ProxyRecord('192.0.2.2', 8080, 'http'),

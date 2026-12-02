@@ -26,13 +26,23 @@ from .campaign_store import CampaignStore
 from .serp_console import NEWS_LOCALES, REGIONS
 from .serp_fields import MODULES, normalize_serp_url
 
+MAX_ACCOUNT_CONCURRENCY = 100
+SITE_SUBMISSIONS_PER_MINUTE = 120
+SITE_QUEUE_HOURS = 24
+SITE_SUBMISSION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS sf_site_submission_windows (
+ account_id uuid NOT NULL REFERENCES sf_accounts(id), minute timestamptz NOT NULL,
+ requests integer NOT NULL DEFAULT 0, PRIMARY KEY(account_id,minute)
+);
+"""
+
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sf_platform_months (
  month date PRIMARY KEY, accepted integer NOT NULL DEFAULT 0 CHECK(accepted>=0)
 );
 CREATE TABLE IF NOT EXISTS sf_accounts (
  id uuid PRIMARY KEY, name text NOT NULL, monthly_limit integer NOT NULL CHECK(monthly_limit BETWEEN 1 AND 100000),
- concurrency integer NOT NULL DEFAULT 3 CHECK(concurrency BETWEEN 1 AND 10),
+ concurrency integer NOT NULL DEFAULT 3 CONSTRAINT sf_accounts_concurrency_range CHECK(concurrency BETWEEN 1 AND 100),
  enabled boolean NOT NULL DEFAULT true, created_at timestamptz NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS sf_keys (
@@ -64,7 +74,7 @@ CREATE TABLE IF NOT EXISTS sf_jobs (
  campaign_id uuid REFERENCES campaigns(id), response jsonb, error_code text,
  quota_month date NOT NULL, charged integer NOT NULL DEFAULT 0 CHECK(charged IN(0,1)),
  created_at timestamptz NOT NULL DEFAULT now(), completed_at timestamptz, enqueued_at timestamptz,
- deadline_at timestamptz NOT NULL DEFAULT (now()+interval '15 minutes'),
+ deadline_at timestamptz NOT NULL DEFAULT (now()+interval '15 minutes'), queue_expires_at timestamptz,
  UNIQUE(account_id,idempotency_key)
 );
 CREATE INDEX IF NOT EXISTS sf_jobs_owner_time ON sf_jobs(account_id,created_at DESC);
@@ -72,6 +82,14 @@ CREATE INDEX IF NOT EXISTS sf_jobs_pending ON sf_jobs(status) WHERE status IN('q
 CREATE INDEX IF NOT EXISTS sf_jobs_monitor_time ON sf_jobs(monitor_id,created_at DESC);
 CREATE INDEX IF NOT EXISTS sf_monitors_due ON sf_monitors(next_run_at) WHERE enabled;
 """
+
+
+def initialize_submission_capacity(db):
+    db.execute(SITE_SUBMISSION_SCHEMA)
+    if not db.execute("SELECT 1 FROM pg_constraint WHERE conrelid='sf_accounts'::regclass AND conname='sf_accounts_concurrency_range'").fetchone():
+        db.execute('ALTER TABLE sf_accounts DROP CONSTRAINT IF EXISTS sf_accounts_concurrency_check, ADD CONSTRAINT sf_accounts_concurrency_range CHECK(concurrency BETWEEN 1 AND 100)')
+    if not db.execute("SELECT 1 FROM pg_attribute WHERE attrelid='sf_jobs'::regclass AND attname='queue_expires_at' AND NOT attisdropped").fetchone():
+        db.execute('ALTER TABLE sf_jobs ADD COLUMN queue_expires_at timestamptz')
 
 
 class ProductError(ValueError):
@@ -123,7 +141,8 @@ def domain_name(value):
 
 
 def middle_images_enabled():
-    return os.getenv('SEARCHFLOW_MIDDLE_IMAGES_ENABLED', '').lower() == 'true'
+    from .image_collection_config import image_collection_enabled
+    return image_collection_enabled()
 
 
 def parameters(payload):
@@ -142,8 +161,9 @@ def parameters(payload):
         raise ProductError('invalid_parameter', '不支持此数据源、地区或语言')
     if provider != 'middle':
         raise ProductError('provider_retired', '新请求统一使用中台，请移除旧 provider 参数', 410)
-    if source == 'google_images' and not middle_images_enabled():
-        raise ProductError('middle_source_not_ready', '图片中台运行器尚未发布启用', 409)
+    if source == 'google_images':
+        from .image_collection_config import require_image_collection
+        require_image_collection()
     if source == 'google_news' and (region, language) not in {(x.split(':')[0], 'zh' if ':zh' in x else 'en') for x in NEWS_LOCALES if x.endswith(':en') or ':zh' in x}:
         raise ProductError('unsupported_locale', '当前新闻 RSS 不支持此地区和语言组合')
     mode = payload.get('trends_mode', 'keyword' if source == 'google_trends' else None)
@@ -186,7 +206,6 @@ def canonical_parameters(payload):
 
 
 def capability_payload():
-    from .image_collection_config import DEFAULT_IMAGE_LIMIT, image_max_items
     from .data_capability_schema import catalog
     from .maps_provider import availability as maps_availability
     return {
@@ -196,7 +215,10 @@ def capability_payload():
         'schema_version': 'searchflow-v1', 'search_mode': 'asynchronous',
         'regions': list(REGIONS), 'languages': ['en', 'zh'], 'depth': [10],
         'sources': [
-            {'id':'google_images','label':'Google Images','method':'openserp_google_images','depth':sorted({DEFAULT_IMAGE_LIMIT, image_max_items()}),'rank_type':'image_grid_order','media_download':False,'new_requests_enabled':middle_images_enabled(),'unavailable_reason':None if middle_images_enabled() else 'middle_images_rollout_pending'},
+            {'id':'google_images','label':'Google Images','method':'openserp_google_images',
+             'depth':[20] if middle_images_enabled() else [],
+             'rank_type':'image_grid_order','media_download':False,'new_requests_enabled':middle_images_enabled(),
+             'unavailable_reason':None if middle_images_enabled() else 'google_images_retired','history_available':True},
             {'id': 'google_web', 'label': 'Google Web', 'method': 'openserp', 'rank_type': 'observed_organic'},
             {'id': 'google_news', 'label': 'Google News', 'method': 'google_news_rss', 'rank_type': 'feed_order'},
             {'id': 'google_trends', 'label': 'Trending Now', 'method': 'trending_now_rss', 'keyword_filter': True, 'regional_hotlist_keyword_filter': False,
@@ -229,12 +251,15 @@ class ProductStore:
         with self.base.connect() as db:
             db.execute('SELECT pg_advisory_xact_lock(20261027,1)')
             db.execute(SCHEMA)
+            initialize_submission_capacity(db)
             from .customer_subscriptions import SCHEMA as subscription_schema
             db.execute(subscription_schema)
             from .news_backfill import SCHEMA as news_enrichment_schema
             db.execute(news_enrichment_schema)
             from .google_local_jobs import SCHEMA as google_local_schema
             db.execute(google_local_schema)
+            from .google_serp_query import SCHEMA as google_serp_schema
+            db.execute(google_serp_schema)
             from .analytics import initialize_projection
             initialize_projection(db)
             db.execute("INSERT INTO sf_platform_months(month,accepted) SELECT quota_month,count(*) FROM sf_jobs GROUP BY quota_month ON CONFLICT(month) DO UPDATE SET accepted=greatest(sf_platform_months.accepted,EXCLUDED.accepted)")
@@ -254,7 +279,7 @@ class ProductStore:
         if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80:
             raise ProductError('invalid_name', '空间名称必须为 1–80 字符')
         limit = integer(payload.get('monthly_limit', 1000), 1, 100000, '月额度')
-        concurrency = integer(payload.get('concurrency', 3), 1, 10, '并发数')
+        concurrency = integer(payload.get('concurrency', 3), 1, MAX_ACCOUNT_CONCURRENCY, '并发数')
         aid = str(uuid4())
         with self.base.connect() as db:
             # One platform budget, including all customers; historical internal jobs stay separate.
@@ -270,7 +295,7 @@ class ProductStore:
         with self.base.connect() as db:
             return db.execute("SELECT a.*,coalesce(m.used,0) used,coalesce(m.reserved,0) reserved FROM sf_accounts a LEFT JOIN sf_months m ON m.account_id=a.id AND m.month=date_trunc('month',now() AT TIME ZONE 'UTC')::date ORDER BY a.created_at DESC").fetchall()
 
-    def authenticate(self, secret, rate_limit=True):
+    def authenticate(self, secret, rate_limit=True, *, site_submission=False, touch=True):
         if not isinstance(secret, str) or not secret or len(secret) > 200:
             raise ProductError('unauthorized', '请提供有效的 API 密钥', 401)
         with self.base.connect() as db:
@@ -278,12 +303,15 @@ class ProductStore:
             if not row:
                 raise ProductError('unauthorized', '密钥无效、已撤销或空间已停用', 401)
             if rate_limit:
-                count = db.execute("INSERT INTO sf_rate_windows(account_id,minute,requests) VALUES(%s,date_trunc('minute',now()),1) ON CONFLICT(account_id,minute) DO UPDATE SET requests=sf_rate_windows.requests+1 RETURNING requests", (row['id'],)).fetchone()['requests']
-                if count > 60:
+                table = 'sf_site_submission_windows' if site_submission else 'sf_rate_windows'
+                limit = SITE_SUBMISSIONS_PER_MINUTE if site_submission else 60
+                count = db.execute(f"INSERT INTO {table}(account_id,minute,requests) VALUES(%s,date_trunc('minute',now()),1) ON CONFLICT(account_id,minute) DO UPDATE SET requests={table}.requests+1 RETURNING requests", (row['id'],)).fetchone()['requests']
+                if count > limit:
                     # Commit the rate window rather than rolling it back with the error.
                     db.commit()
-                    raise ProductError('rate_limited', '每个空间每分钟最多 60 次 API 请求，请稍后重试', 429)
-            db.execute('UPDATE sf_keys SET last_used_at=now() WHERE id=%s', (row['key_id'],))
+                    raise ProductError('rate_limited', f'此入口每分钟最多 {limit} 次请求，请稍后重试', 429)
+            if touch:
+                db.execute('UPDATE sf_keys SET last_used_at=now() WHERE id=%s', (row['key_id'],))
             return row
 
     def keys(self, aid):
@@ -311,7 +339,7 @@ class ProductStore:
             return dict(**a, **m, remaining=max(0,a['monthly_limit']-m['used']-m['reserved']), month=now().strftime('%Y-%m'),
                         statuses={r['status']:r['n'] for r in states}, monitor_monthly_estimate=int(forecast))
 
-    def submit(self, account, payload, idem, config, monitor_id=None, *, _db=None):
+    def submit(self, account, payload, idem, config, monitor_id=None, *, _db=None, site_queue=False):
         p = canonical_parameters(payload) if monitor_id else parameters(payload)
         if not isinstance(idem, str) or not 1 <= len(idem) <= 120 or re.search(r'[\x00-\x1f]', idem):
             raise ProductError('idempotency_required', '请提供 1–120 字符的 Idempotency-Key')
@@ -354,11 +382,13 @@ class ProductStore:
                 requested = p.get('max_items', 100)
                 if requested > 10:
                     window_minutes = (web_deadline_seconds(requested) + 300) / 60
-            db.execute("INSERT INTO sf_jobs(id,account_id,monitor_id,key_id,idempotency_key,fingerprint,parameters,status,campaign_id,quota_month,deadline_at) VALUES(%s,%s,%s,%s,%s,%s,%s,'queued',%s,%s,now()+%s*interval '1 minute')",
-                       (jid,aid,monitor_id,account.get('key_id'),idem,fingerprint,Jsonb(p),cid,month,window_minutes))
+            db.execute("INSERT INTO sf_jobs(id,account_id,monitor_id,key_id,idempotency_key,fingerprint,parameters,status,campaign_id,quota_month,deadline_at,queue_expires_at) VALUES(%s,%s,%s,%s,%s,%s,%s,'queued',%s,%s,now()+%s*interval '1 minute',now()+%s*interval '1 hour')",
+                       (jid,aid,monitor_id,account.get('key_id'),idem,fingerprint,Jsonb(p),cid,month,window_minutes,SITE_QUEUE_HOURS if site_queue else None))
+            if p['provider'] == 'middle' and p['source'] == 'google_web':
+                db.execute("SELECT pg_notify('searchflow_web_jobs','new_web_job')")
         return jid, False
 
-    def submit_batch(self, account, payload, idem, config):
+    def submit_batch(self, account, payload, idem, config, *, durable_web_queue=False):
         if not isinstance(payload, dict) or set(payload) != {'searches'}:
             raise ProductError('invalid_parameter', '批量请求仅支持 searches 数组')
         searches = payload['searches']
@@ -380,7 +410,9 @@ class ProductStore:
             if previous and any(not r['idempotency_key'].startswith(prefix + fingerprint + ':') for r in previous):
                 raise ProductError('idempotency_conflict', '批量幂等键已用于另一组参数', 409)
             for index, p in enumerate(searches):
-                jid, reused = self.submit(account, p, prefix + fingerprint + ':' + str(index), config, _db=db)
+                queue = durable_web_queue and normalized[index]['source'] == 'google_web' and normalized[index]['provider'] == 'middle'
+                jid, reused = self.submit(account, p, prefix + fingerprint + ':' + str(index), config,
+                                          _db=db, site_queue=queue)
                 result.append(dict(id=jid, reused=reused, status_url='/v1/jobs/' + jid))
         return dict(jobs=result, atomic=True, note='整批成功保存或整批回滚；不绕过并发或额度限制。')
 
@@ -388,17 +420,23 @@ class ProductStore:
         if operation not in ('pause', 'resume'):
             raise ProductError('invalid_parameter', '无效任务操作')
         with self.base.connect() as db:
-            row = db.execute('SELECT status,campaign_id,deadline_at FROM sf_jobs WHERE id=%s AND account_id=%s FOR UPDATE',
+            row = db.execute('SELECT status,campaign_id,deadline_at,parameters FROM sf_jobs WHERE id=%s AND account_id=%s FOR UPDATE',
                              (identifier(jid), aid)).fetchone()
             if not row:
                 raise ProductError('not_found', '任务不存在', 404)
+            if operation == 'resume' and row['parameters'].get('source') == 'google_images':
+                from .image_collection_config import require_image_collection
+                require_image_collection()
             if row['status'] not in ('queued', 'running') or row['deadline_at'] <= now():
                 raise ProductError('job_not_active', '任务已结束或期限已到，不能暂停或继续', 409)
             if not row['campaign_id']:
                 raise ProductError('unsupported_provider', '此提供方不支持暂停或继续', 409)
-            campaign = db.execute('SELECT status FROM campaigns WHERE id=%s FOR UPDATE', (row['campaign_id'],)).fetchone()
+            campaign = db.execute('SELECT status,sources FROM campaigns WHERE id=%s FOR UPDATE', (row['campaign_id'],)).fetchone()
             if not campaign or campaign['status'] not in ('active', 'paused'):
                 raise ProductError('job_not_active', '采集已结束，等待任务结算', 409)
+            if operation == 'resume' and 'google_images' in campaign['sources']:
+                from .image_collection_config import require_image_collection
+                require_image_collection()
             state = 'paused' if operation == 'pause' else 'active'
             db.execute('UPDATE campaigns SET status=%s,updated_at=now() WHERE id=%s', (state, row['campaign_id']))
         return dict(id=str(jid), status=row['status'], execution_state=state,
@@ -416,11 +454,36 @@ class ProductStore:
             raise ProductError('not_found', '任务不存在', 404)
         return row
 
+    def quick_status(self, aid, jid, *, detail=False):
+        with self.base.connect() as db:
+            row = db.execute("""SELECT id,status,error_code,charged,created_at,completed_at,
+                parameters->>'source' AS progress_source, parameters->>'provider' AS progress_provider,
+                parameters->>'depth' AS progress_depth, campaign_id AS progress_campaign,
+                enqueued_at AS started_at, queue_expires_at,
+                CASE WHEN status <> 'queued' OR enqueued_at IS NOT NULL THEN deadline_at END AS deadline_at,
+                CASE WHEN response IS NOT NULL THEN jsonb_strip_nulls(jsonb_build_object(
+                    'stage',response->>'stage','collection_retry_code',response->>'collection_retry_code',
+                    'retry_at',response->'collection_retry_at',
+                    'readback_verified',response->'readback_verified'))
+                END response FROM sf_jobs WHERE id=%s AND account_id=%s""", (identifier(jid), aid)).fetchone()
+            if not row:
+                raise ProductError('not_found', '任务不存在', 404)
+            if detail:
+                from .quick_progress import website_progress
+                row['progress'] = website_progress(db, row, aid)
+            else:
+                for field in ('progress_source', 'progress_provider', 'progress_depth', 'progress_campaign'):
+                    row.pop(field)
+        row['result_ready'] = row['status'] == 'succeeded'
+        return row
+
     def finish(self, jid, status, response=None, error=None):
         with self.base.connect() as db:
             j = db.execute("SELECT * FROM sf_jobs WHERE id=%s AND status IN('queued','running') FOR UPDATE", (jid,)).fetchone()
             if not j:
                 return False
+            if status == 'cancelled' and error == 'cancelled_by_customer' and j['parameters']['provider'] == 'middle':
+                response = j['response']
             charge = int(status == 'succeeded')
             db.execute('UPDATE sf_months SET reserved=reserved-1,used=used+%s WHERE account_id=%s AND month=%s', (charge,j['account_id'],j['quota_month']))
             db.execute('UPDATE sf_jobs SET status=%s,response=%s,error_code=%s,charged=%s,completed_at=now() WHERE id=%s', (status,Jsonb(response) if response is not None else None,error,charge,jid))
@@ -431,8 +494,8 @@ class ProductStore:
             return True
 
     def cancel(self, aid, jid):
-        current = self.job(aid,jid)
-        self.finish(identifier(jid),'cancelled',response=current.get('response') if current['parameters']['provider']=='middle' else None,error='cancelled_by_customer')
+        self.job(aid,jid)
+        self.finish(identifier(jid),'cancelled',error='cancelled_by_customer')
         return self.job(aid,jid)
 
     def cancel_quick_submission(self, account, idem):
@@ -566,10 +629,9 @@ class ProductService:
         with self.store.base.connect() as db:
             if not db.execute('SELECT pg_try_advisory_xact_lock(20261027,3) acquired').fetchone()['acquired']:
                 return
-            pending=db.execute("SELECT * FROM sf_jobs WHERE status IN('queued','running') ORDER BY created_at LIMIT 100").fetchall()
+            pending=db.execute("""SELECT id FROM sf_jobs WHERE status IN('queued','running')
+                AND parameters->>'provider' IS DISTINCT FROM 'middle' ORDER BY created_at LIMIT 100""").fetchall()
             for job in pending:
-                if job['parameters']['provider'] == 'middle':
-                    continue  # Independent live-query runner owns deadlines and cancellation.
                 self.store.finish(job['id'], 'failed', error='provider_retired')
             monitors=db.execute('SELECT m.*,a.enabled account_enabled FROM sf_monitors m JOIN sf_accounts a ON a.id=m.account_id WHERE m.enabled AND a.enabled AND m.next_run_at<=now() ORDER BY m.next_run_at LIMIT 10').fetchall()
             for m in monitors:
@@ -580,6 +642,7 @@ class ProductService:
                 except ProductError as exc:
                     db.execute("UPDATE sf_monitors SET next_run_at=now()+interval '5 minutes',last_error=%s WHERE id=%s",(str(exc),m['id']))
             db.execute("DELETE FROM sf_rate_windows WHERE minute<now()-interval '2 hours'")
+            db.execute("DELETE FROM sf_site_submission_windows WHERE minute<now()-interval '2 hours'")
         from .analytics import sync_projection
         sync_projection(self.store.base, limit=100)
 
