@@ -17,7 +17,8 @@ from .search_budget import SearchBudget
 
 
 def make_discovery(config: Config, store: CampaignStore, serp: SerpStore,
-                   campaign: dict, *, proxy_pool: ProxyPool | None = None) -> SearchDiscovery:
+                   campaign: dict, *, proxy_pool: ProxyPool | None = None,
+                   live_web_admission: bool = False) -> SearchDiscovery:
     cid = str(campaign['id'])
     language = 'zh' if any('\u4e00' <= c <= '\u9fff' for c in campaign['query']) else 'en'
     opts = campaign.get('serp_options') or {}
@@ -57,6 +58,10 @@ def make_discovery(config: Config, store: CampaignStore, serp: SerpStore,
         serp_response_recorder=lambda **event: serp.record(cid, **event),
         search_budget=SearchBudget(store), search_budget_owner_ref=cid,
     )
+    if live_web_admission:
+        from .web_live_admission import reserve_live_web
+        discovery.live_web_reserver = lambda proxy_hash, locale, interval: reserve_live_web(
+            store, config, proxy_hash, locale, interval)
     # Old caches lack snippet/rank; do not reuse them as enriched SERP records.
     discovery.locale += ':serp-v1'
     if opts.get('web_region'):
@@ -119,10 +124,14 @@ def run_serp_campaign(campaign_id: str, config: Config | None = None,
     queries = tuple(dict.fromkeys((campaign['query'], *(campaign.get('aliases') or []))))
     sources = campaign.get('sources') or ['google_web']
     opts = campaign.get('serp_options') or {}
-    discovery = make_discovery(config, store, serp, campaign, proxy_pool=proxy_pool)
+    private_web = bool(opts.get('customer_private') and 'google_web' in sources)
+    discovery = make_discovery(config, store, serp, campaign, proxy_pool=proxy_pool,
+                               live_web_admission=private_web)
     discovery.on_proxy_switch = on_proxy_switch
-    discovery.require_web_first_page = bool(opts.get('customer_private') and 'google_web' in sources)
-    if opts.get('customer_private') and 'google_web' in sources:
+    if collection_stop_at is not None:
+        discovery.live_collection_stop_at = collection_stop_at
+    discovery.require_web_first_page = private_web
+    if private_web:
         # Private live queries must attempt later pages even if one page fails.
         # This bounded invocation owns its page budget; no shared frontier lease.
         discovery.page_batch_acquirer = None
@@ -131,14 +140,10 @@ def run_serp_campaign(campaign_id: str, config: Config | None = None,
         discovery.pause_on_proxy_unavailable = True
         discovery.completed_web_pages = skip_web_pages
         discovery.refresh_web_pages = refresh_web_pages
-        if 'google_web' in sources:
-            discovery.live_collection_stop_at = collection_stop_at
-            if collection_stop_at is not None:
-                discovery.query_concurrency = 1
-                discovery.proxy_provider_attempts = 1
-            from .web_live_admission import reserve_live_web
-            discovery.live_web_reserver = lambda proxy_hash, locale, interval: reserve_live_web(
-                store, config, proxy_hash, locale, interval)
+        discovery.live_collection_stop_at = collection_stop_at
+        if collection_stop_at is not None:
+            discovery.query_concurrency = 1
+            discovery.proxy_provider_attempts = 1
     if should_continue is not None:
         original_continue = discovery.should_continue
         discovery.should_continue = lambda: should_continue() and (original_continue is None or original_continue())

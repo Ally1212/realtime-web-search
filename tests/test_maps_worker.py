@@ -45,6 +45,27 @@ class MapsWorkerTests(unittest.TestCase):
     def test_second_worker_cannot_register_or_claim(self):
         self.exercise(False)
 
+    def test_website_work_leaves_spare_maps_capacity_for_keyword_dispatch(self):
+        for lanes, enable_keywords, keyword_running, expected in (
+                (2, True, False, True), (1, True, False, False),
+                (2, False, False, False), (3, True, True, False)):
+            with self.subTest(lanes=lanes, enable_keywords=enable_keywords, keyword_running=keyword_running):
+                base = MagicMock()
+                connection = base.connect.return_value.__enter__.return_value
+                running = [{'task_id': 'monitoring', 'keyword': True, 'retry_at': None}] if keyword_running else []
+                connection.execute.return_value.fetchall.side_effect = [
+                    [{'id': 'website', 'bound': True, 'retry_at': None}], running]
+                connection.execute.return_value.fetchone.return_value = {'pending': False}
+                collector = Mock(supported_task_types=('live_query', 'keyword_search') if enable_keywords else ('live_query',))
+                direct = Mock()
+                runner = maps_worker.ParallelMapsRunner(base, Mock(collector=collector), direct, lanes, Mock())
+                runner.tick()
+                collector.post.assert_not_called()
+                if expected:
+                    direct.claim.assert_called_once_with(['keyword_search'])
+                else:
+                    direct.claim.assert_not_called()
+
     def test_slow_binding_does_not_block_dispatcher_or_dispatch_same_job_twice(self):
         base = MagicMock()
         connection = base.connect.return_value.__enter__.return_value
@@ -59,7 +80,8 @@ class MapsWorkerTests(unittest.TestCase):
             release.wait(3)
 
         with ThreadPoolExecutor(max_workers=2) as executor:
-            runner = maps_worker.ParallelMapsRunner(base, Mock(), Mock(), 2, executor)
+            phases = Mock(collector=Mock(supported_task_types=('live_query',)))
+            runner = maps_worker.ParallelMapsRunner(base, phases, Mock(), 2, executor)
             runner.step = Mock(side_effect=step)
             dispatch = threading.Thread(target=lambda: (runner.tick(), tick_done.set()))
             dispatch.start()

@@ -18,9 +18,10 @@ import requests
 from .keyword_serp_snapshot import task_snapshot
 from .middle_ingest import WhaleLinkClient, ingest_batches, processing_receipts, receipt_query, retry_delay
 from .middle_keyword import (
-    CAPABILITIES, CURSOR_PREFIX, IDENTIFIER, PLATFORM, PLATFORMS, TASK_TYPE, VALIDATION_DATASET, KeywordTask, KeywordTaskError,
+    CAPABILITIES, CURSOR_PREFIX, IDENTIFIER, PLATFORM, PLATFORMS, TASK_TYPE, VALIDATION_DATASET, KeywordTask, KeywordTaskDeferred, KeywordTaskError,
     build_message, read_news, scan, timestamp,
 )
+from .product import ProductError
 
 LOG = logging.getLogger(__name__)
 ADMITTED_STATUSES = ('queued', 'retrying', 'accepted', 'duplicate')
@@ -103,8 +104,9 @@ class Client(WhaleLinkClient):
     def task_post(self, task_id, action, payload=None):
         try:
             return self.post(f'/v1/collection/tasks/{task_id}/{action}', dict(payload or {}, agent_id=self.agent_id))
-        except RuntimeError as exc:
-            if getattr(exc, 'whale_code', '') == 'task_lease_lost':
+        except (RuntimeError, ProductError) as exc:
+            if (getattr(exc, 'whale_code', '') == 'task_lease_lost'
+                    or action == 'heartbeat' and getattr(exc, 'status_code', None) == 404):
                 raise LeaseLost() from None
             raise
 
@@ -146,8 +148,7 @@ class Journal:
             raise KeywordTaskError('unsupported_keyword_cursor')
         prior_id = task.cursor.removeprefix(CURSOR_PREFIX)
         prior = self.get(prior_id) if IDENTIFIER.fullmatch(prior_id) else None
-        succeeded = self.db.execute("SELECT 1 FROM keyword_tasks WHERE id = ? AND status = 'succeeded'",
-                                    (prior_id,)).fetchone()
+        succeeded = self.succeeded(prior_id)
         if (prior is None or prior.get('completion', {}).get('cursor') != task.cursor
                 or prior.get('scope') != task.scope or not succeeded):
             raise KeywordTaskError('keyword_cursor_state_missing', retry=True)
@@ -159,14 +160,69 @@ class Journal:
             raise KeywordTaskError('keyword_cursor_window_excludes_pending')
         return set(prior['consumed']), pending
 
+    def succeeded(self, task_id):
+        return self.db.execute("SELECT 1 FROM keyword_tasks WHERE id = ? AND status = 'succeeded'",
+                               (task_id,)).fetchone() is not None
+
+
+class BoundClient(Client):
+    def __init__(self, collector, task, *, renew_keywords=None):
+        self.collector = collector
+        self.config = Settings(task['dataset_id'], '', whale_source_platform=task['source_platform'])
+        self.agent_id = collector.agent_id
+        self.renew_keywords = renew_keywords
+
+    def pulse(self, task_id):
+        super().pulse(task_id)
+        if self.renew_keywords is not None:
+            self.renew_keywords()
+
+    def post(self, path, payload):
+        if path == '/v1/documents/bulk':
+            return self.collector.post(path, payload, ingest_class='normal')
+        return self.collector.post(path, payload)
+
+    def heartbeat(self, load):
+        return self.collector.heartbeat(load)
+
+    def register(self):
+        raise ValueError('bound_keyword_client_reuses_existing_collector')
+
+    def claim(self):
+        raise ValueError('bound_keyword_client_uses_existing_dispatch')
+
+
+class DirectJournal(Journal):
+    def __init__(self, direct, state):
+        self.direct, self.state = direct, state
+
+    def active(self):
+        return self.state.get('keyword')
+
+    def get(self, task_id):
+        with self.direct.base.connect() as db:
+            row = db.execute('SELECT state FROM sf_middle_direct_tasks WHERE task_id=%s', (task_id,)).fetchone()
+        return row['state'].get('keyword') if row else None
+
+    def save(self, state, status='active'):
+        self.state['keyword'] = state
+        self.state['stage'] = 'keyword_' + status
+        self.direct.save(self.state, {'active': 'running', 'succeeded': 'succeeded', 'released': 'failed'}[status])
+
+    def succeeded(self, task_id):
+        with self.direct.base.connect() as db:
+            return db.execute("SELECT 1 FROM sf_middle_direct_tasks WHERE task_id=%s AND status='succeeded'",
+                              (task_id,)).fetchone() is not None
+
 
 class Runner:
-    def __init__(self, client, journal, fetch, *, persistence_timeout=None, wait=sleep):
+    def __init__(self, client, journal, fetch, *, persistence_timeout=None, wait=sleep, defer_waits=False):
         self.client = client
         self.journal = journal
         self.fetch = fetch
         self.persistence_timeout = persistence_timeout
         self.wait = wait
+        self.defer_waits = defer_waits
 
     def scope(self, task):
         if (not isinstance(task, dict) or not isinstance(task.get('id'), str)
@@ -190,7 +246,7 @@ class Runner:
             raise ValueError('keyword task journal belongs to another collector')
         if (state.get('failure') or {}).get('retry') is True:
             state.pop('failure')
-        if state.get('web_window_error') and 'rows' in state and 'checkpoint' not in state:
+        if (state.get('web_window_error') or state.get('window_error')) and 'rows' in state and 'checkpoint' not in state:
             state['web_replan'] = True
         self.journal.save(state)
         return state
@@ -222,7 +278,7 @@ class Runner:
             rows.append(dict(identity=identity, payload=message, dataset_id=message['dataset_id'],
                              record_key=message['source']['source_record_key']))
         state.update(scope=task.scope, rows=rows)
-        if not state.get('web_window_error'):
+        if not (state.get('web_window_error') or state.get('window_error')):
             cursor, watermark = '', task.until
             if pending:
                 cursor = CURSOR_PREFIX + task.task_id
@@ -242,7 +298,7 @@ class Runner:
         self.journal.save(state)
         try:
             results = self.client.post('/v1/documents/bulk', [row['payload'] for row in rows])
-        except RuntimeError as exc:
+        except (RuntimeError, ProductError) as exc:
             if getattr(exc, 'status_code', None) in (400, 413, 422):
                 raise KeywordTaskError('keyword_ingest_rejected') from None
             raise
@@ -306,8 +362,8 @@ class Runner:
                 self.poll_receipts(state, pending, pulse)
                 attempts = 0
                 delay = poll_delay
-            except (RuntimeError, requests.RequestException) as exc:
-                status = getattr(exc, 'status_code', None)
+            except (RuntimeError, ProductError, requests.RequestException) as exc:
+                status = getattr(exc, 'status_code', getattr(exc, 'status', None))
                 if not isinstance(exc, (requests.Timeout, requests.ConnectionError)) and status not in (429, 502, 503, 504):
                     raise
                 attempts += 1
@@ -324,6 +380,8 @@ class Runner:
                 if remaining <= 0:
                     raise KeywordTaskError('keyword_ingest_unconfirmed', retry=True)
                 delay = min(delay, remaining)
+            if self.defer_waits:
+                raise KeywordTaskDeferred(time() + delay)
             while delay > 0:
                 interval = min(10, delay)
                 self.wait(interval)
@@ -343,17 +401,31 @@ class Runner:
             self.client.pulse(task_id)
 
         pulse()
+        if (state['task'].get('source_platform') == 'google_trends'
+                and getattr(self.fetch, 'platform', None) == 'google_trends'
+                and 'checkpoint' in state and 'trends_coverage' not in state):
+            from .middle_keyword_sources import trends_window_status
+            state.update(trends_window_status())
+            state.pop('checkpoint')
+            state.pop('completion', None)
+            self.journal.save(state)
+        if 'failure' in state:
+            return self.report_failure(state, pulse)
         if 'completion' not in state:
             try:
                 if 'rows' not in state or state.get('web_replan'):
                     self.plan(state, pulse)
                 self.persist(state, pulse)
-                if state.get('web_window_error'):
-                    raise KeywordTaskError(state['web_window_error'], retry=True)
+                window_error = state.get('web_window_error') or state.get('window_error')
+                if window_error:
+                    raise KeywordTaskError(window_error, retry=state.get(
+                        'window_retry', window_error != 'google_trends_window_coverage_unconfirmed'))
             except KeywordTaskError as exc:
                 state['failure'] = dict(message=str(exc), retry=exc.retry)
-                if 'web_snapshot_version' in state:
+                if any(key in state for key in ('web_snapshot_version', 'maps_coverage', 'news_window_scan', 'trends_coverage')):
                     state['failure']['result'] = self.result(state)
+                if exc.http_status is not None:
+                    state['failure'].setdefault('result', {})['upstream_http_status'] = exc.http_status
                 self.journal.save(state)
                 return self.report_failure(state, pulse)
             rows = state['rows']
@@ -378,12 +450,19 @@ class Runner:
                  state['completion']['duplicate_count'], state['checkpoint']['high_watermark'])
 
     def result(self, state):
-        document_ids = dict.fromkeys(row['receipt']['document_id'] for row in state.get('rows', [])
-                                     if self.confirmed(row))
-        result = dict(document_ids=list(document_ids))
+        versions = dict.fromkeys((row['receipt']['document_id'], row['receipt']['version_id'])
+                                 for row in state.get('rows', []) if self.confirmed(row))
+        result = dict(document_ids=list(dict.fromkeys(identity for identity, version in versions)),
+                      document_versions=[dict(document_id=identity, version_id=version)
+                                         for identity, version in versions])
         snapshot = task_snapshot(state)
         if snapshot is not None:
             result['search_snapshot'] = snapshot
+        if 'maps_coverage' in state:
+            result['maps_review_coverage'] = state['maps_coverage']
+        for key in ('news_coverage', 'trends_coverage', 'web_window_coverage'):
+            if key in state:
+                result[key] = state[key]
         return result
 
     def report_failure(self, state, pulse):
@@ -408,10 +487,7 @@ class Runner:
             raise ValueError('keyword task journal belongs to another collector')
         try:
             self.client.heartbeat(1)
-            if 'failure' in state:
-                self.report_failure(state, lambda: self.client.pulse(state['task']['id']))
-            else:
-                self.advance(state)
+            self.advance(state)
         except LeaseLost:
             self.journal.save(state, 'released')
         return True
@@ -442,6 +518,7 @@ def settings():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--check', action='store_true', help='Check packaging without using credentials or contacting a service')
+    parser.add_argument('--once', action='store_true', help='Process at most one task, then exit')
     parser.add_argument('--export-snapshot', metavar='TASK_ID', help='Read a Web search snapshot from this journal')
     parser.add_argument('--state', type=Path, default=Path('/app/keyword-state/journal.sqlite3'))
     args = parser.parse_args()
@@ -474,6 +551,8 @@ def main():
                         proof = candidate.preflight(os.environ['MARSYOO_KEYWORD_MODE'])
                         write_status(args.state, proof)
                         if not proof['ready']:
+                            if args.once:
+                                raise ValueError('keyword_scope_not_ready')
                             LOG.warning('keyword source waiting for authorized credentials')
                             client = None
                             sleep(60)
@@ -483,6 +562,10 @@ def main():
                         runner = Runner(candidate, journal, SourceScanner(config.whale_source_platform, news))
                         client = candidate
                     handled = runner.tick()
+                    if args.once:
+                        write_status(args.state, dict(ready=True, reason='once_finished',
+                                                      platform=config.whale_source_platform, handled=handled))
+                        return
                     write_status(args.state, dict(ready=True, reason='running', platform=config.whale_source_platform))
                     attempts = 0
                     sleep(2 if handled else 15)
@@ -492,6 +575,8 @@ def main():
                     reason = 'credentials_missing' if type(exc) is ValueError and str(exc) == 'keyword_credentials_missing' else 'runtime_' + type(exc).__name__
                     write_status(args.state, dict(ready=False, reason=reason, http=status))
                     LOG.warning('keyword collector retry error=%s status=%s', type(exc).__name__, status)
+                    if args.once:
+                        raise
                     if status in (401, 403):
                         client = None
                     sleep(retry_delay(attempts, getattr(exc, 'retry_after', None), minimum=5))

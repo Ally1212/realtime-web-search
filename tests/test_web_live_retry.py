@@ -3,7 +3,7 @@ from datetime import datetime, timezone
 
 import pytest
 
-from realtime.live_collection import WebRateWait, needs_collection, recover_web_pages, retry_after_timestamp, web_rate_retry_at
+from realtime.live_collection import WebRateWait, needs_collection, recover_web_pages, retry_after_timestamp, web_rate_retry_at, web_rate_retry_time
 from realtime.discovery import GoogleBlocked, SearchDiscovery
 from realtime.live_collection import check_collection
 from realtime.product import ProductError
@@ -160,6 +160,17 @@ def test_repeated_rate_limits_extend_cooldown_without_counting_captcha():
     captcha = {**second, 'page': 3, 'classification': 'captcha'}
     assert web_rate_retry_at([first, captcha]) == 1120
     assert web_rate_retry_at([first, captcha, second]) == 1360
+
+
+@pytest.mark.parametrize('hint', [None, True, '1600', float('nan'), float('inf'), -float('inf')])
+def test_shared_rate_cooldown_ignores_invalid_retry_hints(hint):
+    assert web_rate_retry_time(1000, 1, hint) == 1120
+
+
+@pytest.mark.parametrize('rate_limits,expected', [(1, 1120), (2, 1240), (3, 1480), (10, 1480)])
+def test_shared_rate_cooldown_is_bounded_and_preserves_longer_hint(rate_limits, expected):
+    assert web_rate_retry_time(1000, rate_limits, 1010) == expected
+    assert web_rate_retry_time(1000, rate_limits, 1600) == 1600
 
 
 def test_initial_pass_respects_rate_limit_after_other_request_finishes():

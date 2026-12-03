@@ -42,7 +42,8 @@ class MapsPhases:
         if not state.get('task'):
             tasks = self.collector.post('/v1/collection/tasks/claim', dict(
                 agent_id=self.collector.agent_id, supported_task_types=['live_query'],
-                supported_platforms=['google_maps'], declared_capabilities=CAPABILITIES, limit=1)).get('tasks') or []
+                supported_platforms=['google_maps'], supported_dataset_ids=['google_maps_raw'],
+                declared_capabilities=CAPABILITIES, limit=1)).get('tasks') or []
             if not tasks:
                 return None
             task = tasks[0]

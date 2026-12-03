@@ -6,6 +6,20 @@ from realtime.middle_live_runtime import LiveRunner
 
 
 class IdleDispatchTests(unittest.TestCase):
+    def test_maps_attachment_cannot_overlap_the_original_maps_worker(self):
+        runner = object.__new__(LiveRunner)
+        runner.source = 'google_web'
+        runner.additional_sources = {'google_maps': ('maps-consumer', 'maps-source')}
+        runner.store, runner.collector = MagicMock(), Mock()
+        leader = runner.store.base.connect.return_value.__enter__.return_value
+        leader.execute.return_value.fetchone.side_effect = [{'acquired': True}, {'acquired': False}]
+        with patch.dict('os.environ', SEARCHFLOW_WEB_COLLECTION_SLOTS='1'):
+            with self.assertRaisesRegex(RuntimeError, 'already running'):
+                runner.run()
+        self.assertEqual([call.args[1] for call in leader.execute.call_args_list
+                          if 'pg_try_advisory_lock' in call.args[0]], [(11,), (21,)])
+        runner.collector.register.assert_not_called()
+
     def test_whale_dispatch_is_polled_without_website_jobs(self):
         runner = object.__new__(LiveRunner)
         runner.source = 'google_news'
@@ -24,6 +38,69 @@ class IdleDispatchTests(unittest.TestCase):
             with self.assertRaises(KeyboardInterrupt):
                 runner.run()
         direct.poll.assert_called_once_with(allow_claim=True)
+
+    def test_multi_source_runner_cannot_overlap_an_existing_platform_runner(self):
+        runner = object.__new__(LiveRunner)
+        runner.source = 'google_web'
+        runner.additional_sources = {'google_trends': ('consumer', 'existing-trends-source')}
+        runner.store, runner.collector = MagicMock(), Mock()
+        leader = runner.store.base.connect.return_value.__enter__.return_value
+        leader.execute.return_value.fetchone.side_effect = [{'acquired': True}, {'acquired': False}]
+        with self.assertRaisesRegex(RuntimeError, 'already running'):
+            runner.run()
+        self.assertEqual([call.args[1] for call in leader.execute.call_args_list
+                          if 'pg_try_advisory_lock' in call.args[0]], [(11,), (13,)])
+        runner.collector.register.assert_not_called()
+
+    def test_web_website_work_does_not_block_other_platform_claims(self):
+        runner = object.__new__(LiveRunner)
+        runner.source = 'google_web'
+        runner.additional_sources = {'google_news': ('news-key', 'news-source'),
+                                     'google_trends': ('trends-key', 'trends-source')}
+        runner.store, runner.collector, runner.config = MagicMock(), Mock(), Mock(default_proxy_profile='direct')
+        runner.realtime_precollection = MagicMock()
+        runner.advance = Mock()
+        leader, database = MagicMock(), MagicMock()
+        leader.__enter__.return_value = leader
+        database.__enter__.return_value = database
+        leader.execute.return_value.fetchone.return_value = {'acquired': True}
+        job = dict(id='web', parameters={'source': 'google_web'}, status='running', response={},
+                   deadline_at=datetime.now(timezone.utc) + timedelta(minutes=1))
+        database.execute.return_value.fetchall.return_value = [job]
+        runner.store.base.connect.side_effect = [leader, database, database, database]
+        dispatch = {source: Mock() for source in ('google_web', 'google_news', 'google_trends')}
+        for queue in dispatch.values():
+            queue.poll.return_value = False
+        runner.source_runners = Mock(return_value=({'google_web': runner}, dispatch))
+        with patch.dict('os.environ', SEARCHFLOW_WEB_COLLECTION_SLOTS='1'), \
+             patch('realtime.middle_live_runtime.wait_for_web_queue', side_effect=[None, None, KeyboardInterrupt]):
+            with self.assertRaises(KeyboardInterrupt):
+                runner.run()
+        dispatch['google_web'].poll.assert_called_once_with(allow_claim=False)
+        dispatch['google_news'].poll.assert_called_once_with(allow_claim=True)
+        dispatch['google_trends'].poll.assert_called_once_with(allow_claim=True)
+        self.assertEqual(runner.advance.call_count, 3)
+
+    def test_keyword_only_run_never_reads_or_advances_website_jobs(self):
+        runner = object.__new__(LiveRunner)
+        runner.source, runner.live_enabled = 'google_web', False
+        runner.store, runner.collector, runner.config = MagicMock(), Mock(), Mock(default_proxy_profile='direct')
+        runner.realtime_precollection = Mock()
+        leader, database = MagicMock(), MagicMock()
+        leader.__enter__.return_value = leader
+        database.__enter__.return_value = database
+        leader.execute.return_value.fetchone.return_value = {'acquired': True}
+        runner.store.base.connect.side_effect = [leader, database]
+        queue = Mock()
+        queue.poll.return_value = False
+        runner.source_runners = Mock(return_value=({'google_web': runner}, {'google_web': queue}))
+        with patch.dict('os.environ', SEARCHFLOW_WEB_COLLECTION_SLOTS='1'), \
+             patch('realtime.middle_live_runtime.wait_for_web_queue', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                runner.run()
+        queue.poll.assert_called_once_with(allow_claim=True)
+        database.execute.assert_not_called()
+        runner.realtime_precollection.assert_not_called()
 
 from realtime.middle_direct import DirectTasks, maps_parameters
 from realtime.product import ProductError
@@ -212,6 +289,27 @@ class DirectStateTests(unittest.TestCase):
         r.poll(allow_claim=False)
         self.assertEqual(r.save.call_args.args[1], 'lease_lost')
 
+    def test_canceled_news_or_trends_task_with_missing_heartbeat_stops_retrying(self):
+        for platform in ('google_news', 'google_trends'):
+            with self.subTest(platform=platform):
+                runtime = self.runner()
+                runtime.source = runtime.platform = platform
+                runtime.base = MagicMock()
+                state = dict(task=dict(id='ctask_cancelled', task_type='live_query', payload={}),
+                             stage='waiting_for_collection')
+                db = runtime.base.connect.return_value.__enter__.return_value
+                db.execute.return_value.fetchone.return_value = {'state': state}
+                error = RuntimeError('Whale HTTP 404')
+                error.status_code = 404
+                runtime.collector.post.side_effect = error
+                self.assertTrue(runtime.poll(allow_claim=False))
+                runtime.collector.post.assert_called_once_with(
+                    '/v1/collection/tasks/ctask_cancelled/heartbeat', {'agent_id': runtime.collector.agent_id})
+                self.assertEqual(state['stage'], 'lease_lost')
+                runtime.save.assert_called_once_with(state, 'lease_lost')
+                self.assertNotIn('retry_at', state)
+                runtime.collect.assert_not_called()
+
     def test_cancel_prevents_collection_and_upload(self):
         r=self.runner();state=self.state();state.pop('messages')
         r.collector.post.return_value={'control_signal':'cancel'}
@@ -252,6 +350,546 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
 
     def task(self):
         return dict(id='ctask_direct',task_type='live_query',dataset_id='social_media_raw',source_platform='google_search',required_capabilities=['identity','title'],payload=dict(resource_kind='content',live_query_id='lq_direct',query='energy',region='US',language='en',max_items=2))
+
+    def keyword_runtime(self):
+        config = replace(self.runtime.config, whale_source_platform='google_news',
+                         whale_supported_task_types=('live_query', 'keyword_search'))
+        runtime = DirectTasks(self.base, self.collector, source='google_news', config=config)
+        incoming = dict(id='ctask_keyword', task_type='keyword_search',
+                        dataset_id='social_media_raw', source_platform='google_news',
+                        required_capabilities=['identity', 'title'], leased_by='agent',
+                        payload=dict(keyword='energy', resource_kind='keyword', max_items=3,
+                                     since='2026-11-30T05:35:00Z', until='2026-11-30T05:38:00Z'))
+        return runtime, incoming
+
+    def test_one_live_runner_routes_news_and_trends_through_the_original_dispatch(self):
+        config = replace(self.runtime.config, whale_collector_api_key='fixture',
+                         whale_agent_id='agent', whale_base_url='https://middle.test',
+                         whale_supported_task_types=('live_query', 'keyword_search'))
+        runner = LiveRunner(config, 'web-consumer', additional_sources={
+            'google_news': ('news-consumer', 'existing-news-source'),
+            'google_trends': ('trends-consumer', 'existing-trends-source'),
+        })
+        with patch.object(runner.collector, 'post', return_value={'tasks': []}) as post:
+            website, dispatch = runner.source_runners()
+            self.assertIs(website['google_images'].direct, dispatch['google_web'])
+            for source, platform, name, consumer in (
+                ('google_news', 'google_news', 'existing-news-source', 'news-consumer'),
+                ('google_trends', 'google_trends', 'existing-trends-source', 'trends-consumer'),
+            ):
+                with self.subTest(source=source):
+                    self.assertIs(website[source].collector, runner.collector)
+                    self.assertIs(dispatch[source].collector, runner.collector)
+                    self.assertEqual(website[source].middle._key, consumer)
+                    self.assertEqual(dispatch[source].config.whale_source_name, name)
+                    dispatch[source].poll(allow_claim=True)
+                    self.assertEqual(post.call_args.args[1]['supported_platforms'], [platform])
+                    self.assertEqual(post.call_args.args[1]['supported_dataset_ids'], ['social_media_raw'])
+                    self.assertEqual(post.call_args.args[1]['supported_task_types'], ['live_query', 'keyword_search'])
+                    self.assertEqual(post.call_args.args[1]['agent_id'], 'agent')
+            self.assertEqual(post.call_count, 2)
+
+    def test_move_legacy_news_cursor_to_existing_postgres_journal_without_rebinding_old_task(self):
+        import sqlite3
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from realtime.middle_keyword import CURSOR_PREFIX, KeywordTask
+        from realtime.middle_keyword_runtime import DirectJournal, Journal
+        from scripts.migrate_keyword_checkpoints import migrate
+
+        runtime, incoming = self.keyword_runtime()
+        incoming.update(schedule_id='csched_news', spec_id='cspec_news')
+        parsed = KeywordTask.parse(incoming)
+        cursor = CURSOR_PREFIX + incoming['id']
+        pending = {'identity': 'pending', 'date': '2026-11-30T05:37:30Z'}
+        legacy = dict(task=incoming, agent_id='legacy-news-agent', scope=parsed.scope,
+                      consumed=['saved'], pending_items=[pending],
+                      completion={'cursor': cursor, 'checkpoint': {'cursor': cursor}})
+        next_task = {**incoming, 'id': 'ctask_next',
+                     'payload': {**incoming['payload'], 'cursor': cursor, 'since': '2026-11-30T05:36:00Z'}}
+        continuation = KeywordTask.parse(next_task)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'journal.sqlite3'
+            with sqlite3.connect(path) as db:
+                Journal(db).save(legacy, 'succeeded')
+            scope = dict(platform='google_news', dataset='social_media_raw', agent='legacy-news-agent')
+            journal = DirectJournal(runtime, {'task': next_task})
+            self.assertEqual(migrate(self.base, path, **scope)['would_import'], [incoming['id']])
+            self.assertIsNone(journal.get(incoming['id']))
+            self.assertEqual(migrate(self.base, path, apply=True, **scope)['imported'], [incoming['id']])
+            self.assertEqual(journal.continuation(continuation), ({'saved'}, [pending]))
+            self.assertEqual(journal.get(incoming['id'])['agent_id'], 'legacy-news-agent')
+            self.assertEqual(migrate(self.base, path, apply=True, **scope)['already_imported'], [incoming['id']])
+            with sqlite3.connect(path) as db:
+                Journal(db).save({**legacy, 'task': next_task})
+            with self.assertRaisesRegex(ValueError, 'active lease'):
+                migrate(self.base, path, apply=True, **scope)
+
+    def test_multisource_keyword_pulse_renews_other_platform_and_isolates_its_lease_loss(self):
+        from realtime.middle_keyword_runtime import BoundClient, LeaseLost
+
+        config = replace(self.runtime.config, whale_collector_api_key='fixture', whale_agent_id='agent',
+                         whale_base_url='https://middle.test', whale_supported_task_types=('live_query', 'keyword_search'))
+        runner = LiveRunner(config, 'web-consumer', additional_sources={'google_news': ('news-consumer', 'news-source')})
+        _, dispatch = runner.source_runners()
+        web_task = {**self.task(), 'id': 'ctask_cooling_web', 'task_type': 'keyword_search', 'leased_by': 'agent',
+                    'payload': dict(keyword='energy', resource_kind='keyword', max_items=1,
+                                    since='2026-11-30T05:35:00Z', until='2026-11-30T05:38:00Z')}
+        _, news_task = self.keyword_runtime()
+        dispatch['google_web'].save(dict(task=web_task, retry_at='2099-01-01T00:00:00+00:00'))
+        dispatch['google_news'].save(dict(task=news_task))
+        for lost in (False, True):
+            called = []
+
+            def post(path, payload, **kwargs):
+                task_id = path.split('/')[-2]
+                called.append(task_id)
+                if lost and task_id == web_task['id']:
+                    raise LeaseLost()
+                return dict(task_id=task_id, control_signal='none')
+
+            with self.subTest(peer_lease_lost=lost), patch.object(runner.collector, 'post', side_effect=post):
+                client = BoundClient(runner.collector, news_task, renew_keywords=dispatch['google_news'].renew_other_keywords)
+                client.pulse(news_task['id'])
+                self.assertIn(web_task['id'], called)
+                self.assertIn(news_task['id'], called)
+                with self.base.connect() as db:
+                    web_row = db.execute('SELECT status,source_platform FROM sf_middle_direct_tasks WHERE task_id=%s',
+                                         (web_task['id'],)).fetchone()
+                    news_row = db.execute('SELECT status,source_platform FROM sf_middle_direct_tasks WHERE task_id=%s',
+                                          (news_task['id'],)).fetchone()
+                self.assertEqual(web_row, dict(status='lease_lost' if lost else 'running', source_platform='google_search'))
+                self.assertEqual(news_row, dict(status='running', source_platform='google_news'))
+
+    def test_keyword_only_authorization_does_not_advertise_or_claim_live_queries(self):
+        config = replace(self.runtime.config, whale_collector_api_key='fixture', whale_agent_id='agent',
+                         whale_base_url='https://middle.test', whale_supported_task_types=('keyword_search',))
+        runner = LiveRunner(config, 'consumer-not-used', additional_sources={'google_news': ('news-not-used', 'news')})
+        self.assertEqual(runner.config.whale_supported_task_types, ('keyword_search',))
+        self.assertIsNone(runner.middle)
+        self.assertIsNone(runner.reader)
+        _, dispatch = runner.source_runners()
+        with patch.object(runner.collector, 'post', return_value={'tasks': []}) as post:
+            dispatch['google_news'].poll(allow_claim=True)
+        self.assertEqual(post.call_args.args[1]['supported_task_types'], ['keyword_search'])
+
+    def test_maps_keyword_dispatch_reuses_the_original_identity_and_validation_dataset(self):
+        config = replace(self.runtime.config, whale_collector_api_key='fixture', whale_agent_id='agent',
+                         whale_base_url='https://middle.test', whale_dataset_id='validation_raw',
+                         whale_supported_task_types=('keyword_search',))
+        runner = LiveRunner(config, '', additional_sources={'google_maps': ('', 'existing-maps-source')})
+        website, dispatch = runner.source_runners()
+        maps = dispatch['google_maps']
+        self.assertNotIn('google_maps', website)
+        self.assertIs(maps.collector, runner.collector)
+        self.assertIn(maps, dispatch['google_web'].keyword_peers)
+        with patch.object(runner.collector, 'post', return_value={'tasks': []}) as post:
+            maps.poll(allow_claim=True)
+        self.assertEqual(post.call_args.args[1]['supported_dataset_ids'], ['validation_raw'])
+        self.assertEqual(post.call_args.args[1]['supported_platforms'], ['google_maps'])
+        self.assertEqual(post.call_args.args[1]['supported_task_types'], ['keyword_search'])
+        self.assertEqual(post.call_args.args[1]['agent_id'], 'agent')
+
+    def test_live_maps_uses_the_existing_phase_runner_and_bound_agent(self):
+        config = replace(self.runtime.config, whale_collector_api_key='fixture', whale_agent_id='agent',
+                         whale_base_url='https://middle.test',
+                         whale_supported_task_types=('live_query', 'keyword_search'))
+        runner = LiveRunner(config, 'web-consumer',
+                            additional_sources={'google_maps': ('maps-consumer', 'existing-maps-source')})
+        website, dispatch = runner.source_runners()
+        with patch('realtime.maps_worker.config', return_value={'execution_concurrency': 2}), \
+             patch('realtime.maps_worker.ParallelMapsRunner') as parallel:
+            maps = runner.attach_maps(dispatch['google_maps'], MagicMock())
+        self.assertNotIn('google_maps', website)
+        phases = parallel.call_args.args[1]
+        self.assertIs(maps, parallel.return_value)
+        self.assertIs(phases.direct, dispatch['google_maps'])
+        self.assertIs(phases.collector, phases.direct.collector)
+        self.assertEqual(phases.collector.agent_id, runner.collector.agent_id)
+        self.assertEqual(phases.middle._key, 'maps-consumer')
+        self.assertEqual(phases.direct.config.whale_dataset_id, 'google_maps_raw')
+        self.assertFalse(phases.manage_agent)
+        self.assertNotIn(phases.direct, dispatch['google_web'].keyword_peers)
+        self.assertEqual(phases.direct.keyword_peers, ())
+
+    def test_combined_maps_records_a_keyword_claim_while_a_website_task_is_running(self):
+        from uuid import UUID
+        from realtime.google_local_jobs import LocalJobStore
+        from realtime.maps_worker import ParallelMapsRunner
+        from realtime.product import ProductStore
+
+        config = replace(self.runtime.config, whale_collector_api_key='fixture',
+                         whale_agent_id='agent', whale_base_url='https://middle.test',
+                         whale_supported_task_types=('live_query', 'keyword_search'))
+        runner = LiveRunner(config, 'web-consumer',
+                            additional_sources={'google_maps': ('maps-consumer', 'existing-maps-source')})
+        _, dispatch = runner.source_runners()
+        direct = dispatch['google_maps']
+        account = ProductStore(self.dsn).create_account({'name': 'Maps coexistence', 'monthly_limit': 10})
+        with patch('realtime.google_local_jobs.availability', return_value={'enabled': True, 'global_active_limit': 4}):
+            website_id, _ = LocalJobStore(self.base).submit({'id': account['account_id']},
+                                                          {'query': 'website query'}, 'website')
+        with self.base.connect() as db:
+            db.execute("""UPDATE sf_google_local_jobs SET status='running',
+                middle_state='{"task":{"id":"ctask_maps_website"}}'::jsonb WHERE id=%s""", (website_id,))
+        _, incoming = self.keyword_runtime()
+        incoming.update(id='ctask_maps_keyword', source_platform='google_maps', dataset_id='google_maps_raw')
+        incoming['payload']['source_options'] = {'city': 'Seattle'}
+        phases = Mock(collector=direct.collector)
+        executor = Mock()
+        scheduler = ParallelMapsRunner(self.base, phases, direct, 2, executor)
+        with patch.object(direct.collector, 'post', return_value={'tasks': [incoming]}) as post:
+            scheduler.tick()
+        post.assert_called_once()
+        path, claim = post.call_args.args
+        self.assertEqual(path, '/v1/collection/tasks/claim')
+        self.assertEqual(claim['supported_task_types'], ['keyword_search'])
+        self.assertEqual(claim['supported_platforms'], ['google_maps'])
+        self.assertEqual(claim['supported_dataset_ids'], ['google_maps_raw'])
+        self.assertEqual(claim['agent_id'], runner.collector.agent_id)
+        with self.base.connect() as db:
+            record = db.execute('SELECT state,status FROM sf_middle_direct_tasks WHERE task_id=%s',
+                                (incoming['id'],)).fetchone()
+            self.assertEqual(record, dict(state=dict(task=incoming, stage='claimed'), status='running'))
+        executor.submit.assert_called_once_with(scheduler.step, UUID(website_id))
+
+    def test_bound_maps_keyword_lease_loss_uses_the_shared_failure_path(self):
+        from realtime.middle_keyword_runtime import BoundClient, LeaseLost
+        from realtime.middle_maps_collector import MapsCollector
+
+        session = Mock()
+        session.post.return_value = Mock(status_code=409, headers={}, json=lambda: {'code': 'task_lease_lost'})
+        collector = MapsCollector('https://middle.test', 'fixture', agent_id='agent', session=session,
+                                  manage_agent=False, supported_task_types=('keyword_search',))
+        client = BoundClient(collector, {'dataset_id': 'google_maps_raw', 'source_platform': 'google_maps'})
+        client.heartbeat(1)
+        session.post.assert_not_called()
+        with self.assertRaises(LeaseLost):
+            client.pulse('ctask_lost')
+        session.post.assert_called_once()
+
+    def test_keyword_uses_existing_collector_and_postgres_task_journal(self):
+        runtime, incoming = self.keyword_runtime()
+        documents = []
+
+        def post(path, payload, **kwargs):
+            if path.endswith('/receipts'):
+                return {'receipts': [{**entry, 'status': 'accepted' if documents else 'unknown', 'document_id': 'doc_keyword',
+                                      'version_id': 'ver_keyword'} for entry in payload]}
+            if path.endswith('/complete'):
+                return {'task': {'id': incoming['id'], 'status': 'succeeded'}}
+            if path.endswith('/bulk'):
+                documents.extend(payload)
+                self.assertEqual(kwargs, {'ingest_class': 'normal'})
+                return [{'receipt_status': 'accepted'} for entry in payload]
+            return {'task_id': incoming['id'], 'control_signal': 'none'}
+
+        self.collector.post.side_effect = post
+        runtime.accept(incoming)
+        feed = dict(news_results=[dict(link='https://example.org/energy', title='Energy',
+                                     date='2026-11-30T05:37:10Z')], feed_parse_issues=[])
+        with patch('realtime.middle_keyword_sources.read_news', return_value=feed), \
+                patch('realtime.middle_keyword_runtime.sqlite3.connect', side_effect=AssertionError('parallel journal')):
+            self.assertFalse(runtime.poll(allow_claim=False))
+            with self.base.connect() as db:
+                state = db.execute('SELECT state FROM sf_middle_direct_tasks').fetchone()['state']
+            state.pop('retry_at')
+            runtime.save(state)
+            self.assertTrue(runtime.poll(allow_claim=False))
+        with self.base.connect() as db:
+            row = db.execute('SELECT status,state FROM sf_middle_direct_tasks').fetchone()
+        self.assertEqual(row['status'], 'succeeded')
+        self.assertEqual(row['state']['keyword']['checkpoint']['high_watermark'], incoming['payload']['until'])
+        self.assertEqual(row['state']['keyword']['agent_id'], 'agent')
+        self.assertEqual(len(documents), 1)
+        self.assertEqual(documents[0]['source']['collection_task_id'], incoming['id'])
+        self.collector.register.assert_not_called()
+        self.assertFalse(any(call.args[0].endswith('/fail') for call in self.collector.post.call_args_list))
+
+    def test_keyword_waiting_task_keeps_lease_without_claiming_or_fetching(self):
+        runtime, incoming = self.keyword_runtime()
+        runtime.accept(incoming)
+        runtime.save(dict(task=incoming, stage='waiting_for_keyword',
+                          retry_at='2099-01-01T00:00:00+00:00'))
+        self.collector.post.return_value = {'task_id': incoming['id'], 'control_signal': 'none'}
+        with patch('realtime.middle_keyword_sources.SourceScanner.scan') as scan:
+            self.assertFalse(runtime.poll(allow_claim=False))
+        scan.assert_not_called()
+        self.assertTrue(any(call.args[0].endswith('/heartbeat') for call in self.collector.post.call_args_list))
+        self.assertFalse(any(call.args[0].endswith('/claim') for call in self.collector.post.call_args_list))
+
+    def test_keyword_pending_failure_survives_restart_without_recollecting(self):
+        import requests
+        from realtime.middle_keyword import KeywordTaskError
+        runtime, incoming = self.keyword_runtime()
+        attempts = []
+
+        def post(path, payload):
+            if path.endswith('/fail'):
+                attempts.append(dict(payload))
+                if len(attempts) == 1:
+                    raise requests.Timeout('failure acknowledgement lost')
+                return {'task': {'id': incoming['id'], 'status': 'pending'}}
+            return {'task_id': incoming['id'], 'control_signal': 'none'}
+
+        self.collector.post.side_effect = post
+        runtime.accept(incoming)
+        with patch('realtime.middle_keyword_sources.SourceScanner.scan',
+                   side_effect=KeywordTaskError('google_search_page_unconfirmed', retry=True)) as scan:
+            self.assertTrue(runtime.poll(allow_claim=False))
+            scan.assert_called_once()
+        with self.base.connect() as db:
+            row = db.execute('SELECT status,state FROM sf_middle_direct_tasks WHERE task_id=%s',
+                             (incoming['id'],)).fetchone()
+        self.assertEqual(row['status'], 'running')
+        self.assertEqual(row['state']['keyword']['failure'],
+                         dict(message='google_search_page_unconfirmed', retry=True))
+        row['state'].pop('retry_at')
+        runtime.save(row['state'])
+        resumed = DirectTasks(self.base, self.collector, source=runtime.source, config=runtime.config)
+        with patch('realtime.middle_keyword_sources.SourceScanner.scan',
+                   side_effect=AssertionError('must resend the durable failure before collecting')) as scan:
+            self.assertTrue(resumed.poll(allow_claim=False))
+            scan.assert_not_called()
+        with self.base.connect() as db:
+            row = db.execute('SELECT status,state FROM sf_middle_direct_tasks WHERE task_id=%s',
+                             (incoming['id'],)).fetchone()
+        self.assertEqual(row['status'], 'failed')
+        self.assertEqual(attempts, [attempts[0], attempts[0]])
+        self.assertNotIn('checkpoint', row['state']['keyword'])
+        self.assertFalse(any(call.args[0].endswith(('/bulk', '/complete', '/claim'))
+                             for call in self.collector.post.call_args_list))
+
+    def test_keyword_cooldown_claims_only_live_tasks_without_blocking_them(self):
+        runtime, incoming = self.keyword_runtime()
+        runtime.accept(incoming)
+        runtime.save(dict(task=incoming, stage='waiting_for_keyword', retry_at='2099-01-01T00:00:00+00:00'))
+        live = dict(self.task(), source_platform='google_news')
+        self.collector.post.side_effect = lambda path, payload: (
+            {'tasks': [live]} if path.endswith('/claim')
+            else {'task_id': incoming['id'], 'control_signal': 'none'})
+        self.assertFalse(runtime.poll(allow_claim=True))
+        claims = [call.args[1] for call in self.collector.post.call_args_list if call.args[0].endswith('/claim')]
+        self.assertEqual(len(claims), 1)
+        self.assertEqual(claims[0]['supported_task_types'], ['live_query'])
+        self.assertEqual(claims[0]['supported_dataset_ids'], ['social_media_raw'])
+        with patch.object(runtime, 'advance') as advance:
+            self.assertTrue(runtime.poll(allow_claim=True))
+        self.assertEqual(advance.call_args.args[0]['task']['id'], live['id'])
+        with self.base.connect() as db:
+            row = db.execute('SELECT status FROM sf_middle_direct_tasks WHERE task_id=%s', (incoming['id'],)).fetchone()
+        self.assertEqual(row['status'], 'running')
+
+    def test_live_heartbeat_also_renews_cooling_keyword_lease(self):
+        runtime, incoming = self.keyword_runtime()
+        runtime.accept(incoming)
+        runtime.save(dict(task=incoming, stage='waiting_for_keyword', retry_at='2099-01-01T00:00:00+00:00'))
+        self.collector.post.side_effect = lambda path, payload: dict(
+            task_id=path.split('/')[-2], control_signal='none')
+        runtime.pulse(dict(task=dict(self.task(), source_platform='google_news')))
+        heartbeats = [call.args[0] for call in self.collector.post.call_args_list if call.args[0].endswith('/heartbeat')]
+        self.assertIn('/v1/collection/tasks/ctask_keyword/heartbeat', heartbeats)
+        self.assertIn('/v1/collection/tasks/ctask_direct/heartbeat', heartbeats)
+
+    def test_live_claim_failure_preserves_keyword_cooldown(self):
+        runtime, incoming = self.keyword_runtime()
+        runtime.accept(incoming)
+        retry_at = '2099-01-01T00:00:00+00:00'
+        runtime.save(dict(task=incoming, stage='waiting_for_keyword', retry_at=retry_at))
+
+        def post(path, payload):
+            if path.endswith('/claim'):
+                raise RuntimeError('Whale HTTP 429')
+            return dict(task_id=incoming['id'], control_signal='none')
+
+        self.collector.post.side_effect = post
+        self.assertFalse(runtime.poll(allow_claim=True))
+        with self.base.connect() as db:
+            row = db.execute('SELECT status,state FROM sf_middle_direct_tasks WHERE task_id=%s', (incoming['id'],)).fetchone()
+        self.assertEqual(row['status'], 'running')
+        self.assertEqual(row['state']['retry_at'], retry_at)
+        self.assertFalse(any(call.args[0].endswith('/fail') for call in self.collector.post.call_args_list))
+
+    def test_cooling_keyword_lease_loss_does_not_fail_live_task(self):
+        from realtime.middle_keyword_runtime import LeaseLost
+        runtime, incoming = self.keyword_runtime()
+        runtime.accept(incoming)
+        runtime.save(dict(task=incoming, stage='waiting_for_keyword', retry_at='2099-01-01T00:00:00+00:00'))
+
+        def post(path, payload):
+            if incoming['id'] in path:
+                raise LeaseLost()
+            return dict(task_id=path.split('/')[-2], control_signal='none')
+
+        self.collector.post.side_effect = post
+        runtime.pulse(dict(task=dict(self.task(), source_platform='google_news')))
+        with self.base.connect() as db:
+            row = db.execute('SELECT status FROM sf_middle_direct_tasks WHERE task_id=%s', (incoming['id'],)).fetchone()
+        self.assertEqual(row['status'], 'lease_lost')
+        self.assertFalse(any(call.args[0].endswith('/fail') for call in self.collector.post.call_args_list))
+
+    def test_keyword_web_pages_resume_through_original_dispatch_without_new_identity(self):
+        runtime, incoming = self.keyword_runtime()
+        incoming['source_platform'] = 'google_search'
+        incoming['payload']['max_items'] = 1
+        runtime.config = replace(runtime.config, whale_source_platform='google_search', google_web_max_pages=11)
+        runtime.source, runtime.platform = 'google_web', 'google_search'
+        runtime.accept(incoming)
+        discovery = Mock()
+        discovery._discover_google_page.return_value = []
+        discovery.transport.last_serp_response = {'upstream_metadata': {'organic_link_counts': {'observed': 0, 'saved': 0}}}
+
+        def post(path, payload, **kwargs):
+            if path.endswith('/complete'):
+                return {'task': {'id': incoming['id'], 'status': 'succeeded'}}
+            return {'task_id': incoming['id'], 'control_signal': 'none'}
+
+        self.collector.post.side_effect = post
+        with patch('realtime.config.Config', return_value=runtime.config), \
+                patch('realtime.serp_worker.make_discovery', return_value=discovery):
+            for page in range(1, 12):
+                self.assertEqual(runtime.poll(allow_claim=False), page == 11)
+        self.assertEqual([call.args[1] for call in discovery._discover_google_page.call_args_list], list(range(1, 12)))
+        self.collector.register.assert_not_called()
+        with self.base.connect() as db:
+            row = db.execute('SELECT state,status FROM sf_middle_direct_tasks').fetchone()
+        self.assertEqual(row['status'], 'succeeded')
+        self.assertEqual(len(row['state']['keyword']['web_pages']), 11)
+
+    def test_keyword_web_cooldown_resumes_same_page_after_dispatcher_restart(self):
+        from realtime.discovery import GoogleBlocked
+        runtime, incoming = self.keyword_runtime()
+        incoming['source_platform'] = 'google_search'
+        runtime.config = replace(runtime.config, whale_source_platform='google_search', google_web_max_pages=11)
+        runtime.source, runtime.platform = 'google_web', 'google_search'
+        runtime.accept(incoming)
+        discovery = Mock()
+        discovery._discover_google_page.side_effect = [[], GoogleBlocked('google_captcha', captcha=True), []]
+        discovery.transport.last_serp_response = {'upstream_metadata': {'organic_link_counts': {'observed': 0, 'saved': 0}}}
+        self.collector.post.side_effect = lambda path, payload: dict(task_id=incoming['id'], control_signal='none')
+        clock = [1000.]
+        with patch('realtime.config.Config', return_value=runtime.config), \
+                patch('realtime.serp_worker.make_discovery', return_value=discovery), \
+                patch('realtime.middle_keyword_sources.time.time', side_effect=lambda: clock[0]):
+            self.assertFalse(runtime.poll(allow_claim=False))
+            self.assertFalse(runtime.poll(allow_claim=False))
+            with self.base.connect() as db:
+                before = db.execute('SELECT state FROM sf_middle_direct_tasks').fetchone()['state']
+            self.assertEqual(list(before['keyword']['web_pages']), ['energy:1'])
+            self.assertEqual(before['keyword']['web_failures']['energy:2']['retry_at'], 2800.)
+            resumed = DirectTasks(self.base, self.collector, source=runtime.source, config=runtime.config)
+            with patch('realtime.middle_direct.datetime', wraps=datetime) as wall:
+                wall.now.return_value = datetime.fromtimestamp(2000., timezone.utc)
+                self.assertFalse(resumed.poll(allow_claim=False))
+                self.assertEqual(discovery._discover_google_page.call_count, 2)
+                clock[0] = 2801.
+                wall.now.return_value = datetime.fromtimestamp(clock[0], timezone.utc)
+                self.assertFalse(resumed.poll(allow_claim=False))
+        with self.base.connect() as db:
+            after = db.execute('SELECT state,status FROM sf_middle_direct_tasks').fetchone()
+        self.assertEqual(after['status'], 'running')
+        self.assertEqual(set(after['state']['keyword']['web_pages']), {'energy:1', 'energy:2'})
+        self.assertEqual(after['state']['keyword']['agent_id'], before['keyword']['agent_id'])
+        self.assertEqual(after['state']['keyword']['campaign_id'], before['keyword']['campaign_id'])
+        self.assertNotIn('checkpoint', after['state']['keyword'])
+        self.assertEqual([call.args[1] for call in discovery._discover_google_page.call_args_list], [1, 2, 2])
+        self.assertFalse(any(call.args[0].endswith(('/bulk', '/complete', '/claim'))
+                             for call in self.collector.post.call_args_list))
+        self.collector.register.assert_not_called()
+
+    def test_keyword_cooldown_lease_loss_does_not_resume_or_recollect(self):
+        runtime, incoming = self.keyword_runtime()
+        runtime.accept(incoming)
+        runtime.save(dict(task=incoming, stage='waiting_for_keyword', retry_at='2099-01-01T00:00:00+00:00'))
+        error = RuntimeError('Whale HTTP 409')
+        error.status_code, error.whale_code = 409, 'task_lease_lost'
+        self.collector.post.side_effect = error
+        with patch('realtime.middle_keyword_sources.SourceScanner.scan') as scan:
+            self.assertTrue(runtime.poll(allow_claim=False, report_load=False))
+        with self.base.connect() as db:
+            self.assertEqual(db.execute('SELECT status FROM sf_middle_direct_tasks').fetchone()['status'], 'lease_lost')
+        scan.assert_not_called()
+
+    def test_keyword_repeated_captcha_is_reclaimed_without_early_source_retry(self):
+        from realtime.discovery import GoogleBlocked
+        runtime, incoming = self.keyword_runtime()
+        incoming['source_platform'] = 'google_search'
+        runtime.config = replace(runtime.config, whale_source_platform='google_search', google_web_max_pages=11)
+        runtime.source, runtime.platform = 'google_web', 'google_search'
+        challenge = GoogleBlocked('google_captcha', captcha=True)
+        discovery = Mock()
+        discovery._discover_google_page.side_effect = [challenge, challenge, []]
+        discovery.transport.last_serp_response = {'upstream_metadata': {'organic_link_counts': {'observed': 0, 'saved': 0}}}
+
+        def post(path, payload):
+            if path.endswith('/fail'):
+                self.assertTrue(payload['retry'])
+                self.assertNotIn('checkpoint', payload)
+                return dict(task=dict(id=incoming['id'], status='pending'))
+            return dict(task_id=incoming['id'], control_signal='none')
+
+        self.collector.post.side_effect = post
+        runtime.accept(incoming)
+        clock = [1000.]
+        with patch('realtime.config.Config', return_value=runtime.config), \
+                patch('realtime.serp_worker.make_discovery', return_value=discovery), \
+                patch('realtime.middle_keyword_sources.time.time', side_effect=lambda: clock[0]), \
+                patch('realtime.middle_direct.datetime', wraps=datetime) as wall:
+            wall.now.side_effect = lambda *args: datetime.fromtimestamp(clock[0], timezone.utc)
+            self.assertFalse(runtime.poll(allow_claim=False))
+            clock[0] = 2800.
+            self.assertTrue(runtime.poll(allow_claim=False))
+            with self.base.connect() as db:
+                row = db.execute('SELECT state,status FROM sf_middle_direct_tasks').fetchone()
+            self.assertEqual(row['status'], 'failed')
+            failure = row['state']['keyword']['web_failures']['energy:1']
+            self.assertEqual(failure['retry_at'], 4600.)
+            self.assertNotIn('refused', failure)
+            self.assertTrue(runtime.accept(incoming))
+            self.assertFalse(runtime.poll(allow_claim=False))
+            self.assertEqual(discovery._discover_google_page.call_count, 2)
+            clock[0] = 4600.
+            self.assertFalse(runtime.poll(allow_claim=False))
+            self.assertEqual(discovery._discover_google_page.call_count, 3)
+        with self.base.connect() as db:
+            row = db.execute('SELECT state,status FROM sf_middle_direct_tasks').fetchone()
+        self.assertEqual(row['status'], 'running')
+        self.assertEqual(row['state']['keyword']['web_pages'], {'energy:1': []})
+        self.assertNotIn('checkpoint', row['state']['keyword'])
+        self.assertFalse(any(call.args[0].endswith(('/bulk', '/complete'))
+                             for call in self.collector.post.call_args_list))
+        self.collector.register.assert_not_called()
+
+    def test_original_claim_accepts_both_task_modes_with_dataset_scope(self):
+        runtime, incoming = self.keyword_runtime()
+        self.collector.post.return_value = {'tasks': []}
+        self.assertFalse(runtime.poll(allow_claim=True))
+        claim = self.collector.post.call_args.args[1]
+        self.assertEqual(claim['agent_id'], 'agent')
+        self.assertEqual(claim['supported_task_types'], ['live_query', 'keyword_search'])
+        self.assertEqual(claim['supported_dataset_ids'], ['social_media_raw'])
+
+    def test_keyword_is_not_accepted_when_existing_collector_has_not_enabled_it(self):
+        runtime, incoming = self.keyword_runtime()
+        runtime.config = replace(runtime.config, whale_supported_task_types=('live_query',))
+        with self.assertRaises(ValueError):
+            runtime.accept(incoming)
+        with self.base.connect() as db:
+            self.assertIsNone(db.execute('SELECT 1 FROM sf_middle_direct_tasks').fetchone())
+
+    def test_invalid_keyword_payload_is_reported_through_existing_lease(self):
+        runtime, incoming = self.keyword_runtime()
+        incoming['required_capabilities'] = ['body']
+        self.collector.post.side_effect = lambda path, payload: (
+            {'task': {'id': incoming['id']}} if path.endswith('/fail')
+            else {'task_id': incoming['id'], 'control_signal': 'none'})
+        runtime.accept(incoming)
+        with patch('realtime.middle_keyword_sources.SourceScanner.scan') as scan:
+            self.assertTrue(runtime.poll(allow_claim=False))
+        scan.assert_not_called()
+        failure = next(call.args[1] for call in self.collector.post.call_args_list if call.args[0].endswith('/fail'))
+        self.assertEqual(failure['message'], 'unsupported_keyword_capability')
+        self.assertFalse(failure['retry'])
 
     def test_generic_trends_claim_completes_with_one_keyword_series(self):
         config = replace(self.runtime.config, whale_source_platform='google_trends')
@@ -509,6 +1147,10 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
             def record(cid,config,*,should_continue):
                 self.assertTrue(should_continue())
                 self.record(cid,'google_web','https://example.org/direct','Direct result')
+                for page in range(2, 12):
+                    self.console.record(cid, source='google_web', provider='openserp', query='energy',
+                        page=page, language='en', elapsed_seconds=.1, classification='empty', http_status=200,
+                        response=dict(organic_results=[]))
             run.side_effect=record
             messages=self.runtime.collect(state)
         self.assertEqual(len(messages),1)
@@ -704,24 +1346,33 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
         usage = store.usage(account['account_id'])
         self.assertEqual((usage['used'], usage['reserved']), (0, 1))
 
-    def test_multiple_persisted_pages_deliver_unique_links_with_page_proof(self):
+    def test_filled_quantity_still_recovers_eligible_pages_before_delivery(self):
         task = self.task()
         task['payload']['max_items'] = 3
         self.runtime.accept(task)
         with self.base.connect() as db:
             state = db.execute('SELECT state FROM sf_middle_direct_tasks').fetchone()['state']
-        def collect_pages(cid, config, *, should_continue):
+        attempts = []
+
+        def collect_pages(cid, config, *, should_continue, skip_web_pages=(), refresh_web_pages=()):
             self.assertEqual(config.google_web_max_pages, 11)
             self.assertTrue(should_continue())
-            for page, links in ((1, ['a', 'b']), (2, ['b', 'c'])):
+            attempts.append((set(skip_web_pages), set(refresh_web_pages)))
+            source_pages = ([(page, []) for page in range(3, 12)] if skip_web_pages
+                            else [(1, ['a', 'b']), (2, ['b', 'c'])])
+            for page, links in source_pages:
                 self.console.record(cid, source='google_web', provider='openserp', query='energy',
-                    page=page, language='en', elapsed_seconds=.1, classification='results', http_status=200,
+                    page=page, language='en', elapsed_seconds=.1,
+                    classification='results' if links else 'empty', http_status=200,
                     response=dict(organic_results=[dict(link='https://example.org/'+link,
                         title=link, position=rank) for rank, link in enumerate(links, 1)]))
-        with patch('realtime.serp_worker.run_serp_campaign', side_effect=collect_pages):
+
+        with patch('realtime.serp_worker.run_serp_campaign', side_effect=collect_pages), \
+             patch('realtime.live_collection.time.sleep'):
             messages = self.runtime.collect(state)
+        self.assertEqual(attempts, [(set(), set()), ({1, 2}, set())])
         self.assertEqual(len(messages), 3)
         records = [m['content']['platform_payload']['record'] for m in messages]
         self.assertEqual([r['page'] for r in records], [1, 1, 2])
-        self.assertTrue(all(r['collection_coverage']['pages_searched'] == [1, 2] for r in records))
+        self.assertTrue(all(r['collection_coverage']['pages_searched'] == list(range(1, 12)) for r in records))
         self.assertTrue(all(r['collection_coverage']['delivered_entities'] == 3 for r in records))

@@ -10,6 +10,11 @@ SNAPSHOT_VERSION = 1
 PAGE_LIMIT = 11
 PRIVATE_QUERY_FIELD = re.compile(r'token|password|secret|api[_-]?key|authorization|credential', re.I)
 FIELDS = ('title', 'snippet', 'position', 'rank_absolute', 'observed_url', 'target_url', 'resolution_status')
+PUBLIC_PAGE_ERRORS = frozenset({
+    'google_captcha', 'google_consent', 'google_javascript_required', 'google_http_403',
+    'google_http_429', 'google_query_inflight', 'google_web_rate_wait', 'google_web_circuit_open',
+    'google_timeout', 'openserp_incomplete_page', 'openserp_unavailable',
+})
 
 
 def observed_url(value):
@@ -54,12 +59,18 @@ def task_snapshot(state):
         return None
     pages = []
     missing = []
+    failed = []
+    failures = state.get('web_failures', {})
     for term in state['web_snapshot_terms']:
         for page in range(1, PAGE_LIMIT + 1):
             key = f'{term}:{page}'
             complete = key in state['web_pages']
             if not complete:
                 missing.append(dict(keyword=term, page=page))
+                if key in failures:
+                    reason = failures[key]['reason']
+                    failed.append(dict(keyword=term, page=page,
+                                       reason=reason if reason in PUBLIC_PAGE_ERRORS else 'page_unconfirmed'))
             rows = state['web_pages'].get(key) if complete else state.get('web_partial_pages', {}).get(key)
             if rows is not None:
                 results = [{name: row.get(name) for name in FIELDS} for row in rows]
@@ -72,4 +83,5 @@ def task_snapshot(state):
         unresolved_count=sum(result['resolution_status'] == 'unresolved'
                              for page in pages for result in page['results']),
         pages=pages, missing_pages=missing,
+        **({'failed_pages': failed} if failed else {}),
     )

@@ -89,6 +89,20 @@ def _place_summary(place):
     return {key: value for key, value in place.items() if key != 'source_fields'}
 
 
+def _normalize_snapshot_places(raw, conditions, recorded, *, compact=False):
+    from .maps_provider import normalize
+
+    legacy = bool(recorded) and all('source_identity' not in place and 'maps_url_kind' not in place
+                                    for place in recorded)
+    expected = digest(recorded)
+    for identity_from_url in (False,) if legacy else (True, False):
+        places = normalize(raw, conditions, legacy_identity=legacy, identity_from_url=identity_from_url)
+        projection = [_place_summary(place) for place in places] if compact else places
+        if digest(projection) == expected:
+            return places
+    return None
+
+
 def _unpack_raw(encoded, source_hash):
     if not isinstance(encoded, str) or len(encoded) > MAPS_MESSAGE_BUDGET:
         raise ValueError()
@@ -104,12 +118,10 @@ def snapshot_places(payload):
     """Restore full, scope-checked place records after immutable readback."""
     if payload.get('schema_version') != COMPACT_SNAPSHOT_SCHEMA:
         return payload['places']
-    from .maps_provider import normalize
-
     try:
         raw = _unpack_raw(payload['raw_response_gzip_base64'], payload['source_response_hash'])
-        places = normalize(raw, payload['query_conditions'])
-        if digest([_place_summary(place) for place in places]) != digest(payload['places']):
+        places = _normalize_snapshot_places(raw, payload['query_conditions'], payload['places'], compact=True)
+        if places is None:
             raise ValueError()
     except (KeyError, TypeError, ValueError, OSError, EOFError, zlib.error):
         raise ProductError('middle_snapshot_mismatch', '压缩地图快照校验失败', 502) from None
@@ -189,7 +201,8 @@ def place_delivery(snapshot):
     for rank, place in enumerate(snapshot['places'], start=1):
         place_id = 'maps-place:' + digest(place['data_id'])
         observation_text = f"{place['name']}\nGoogle Maps observation at {observed_at}\nQuery snapshot {query_key}"
-        payload = dict(context, rank=rank, place=place, platform_metrics=dict(place_count=1))
+        payload = dict(context, rank=rank, place=place, platform_metrics=dict(place_count=1),
+                       text_role='collector_generated_place_observation')
         message = dict(
             schema_version='whale.ingest.v1', dataset_id='google_maps_raw',
             source=dict(source_platform='google_maps', source_name='searchflow.maps.place',
@@ -255,7 +268,6 @@ def task_parameters(task, *, query_id, task_id, expected_parameters):
 def query_snapshot(*, job_id, query_id, task_id, parameters, result, observed_at):
     """Preserve provider raw objects and every delivered field before upload."""
     from .google_local_jobs import parameters as validate
-    from .maps_provider import normalize
     p = prepare(validate(parameters))
     raw, places = result.get('raw_response'), result.get('places')
     if not isinstance(raw, list) or not isinstance(places, list):
@@ -264,12 +276,12 @@ def query_snapshot(*, job_id, query_id, task_id, parameters, result, observed_at
     if result.get('response_hash') != source_hash:
         raise ProductError('maps_invalid_response', '地图原始响应摘要不一致', 502)
     # Recompute from raw: a normalized result must not silently lose fields.
-    if digest(normalize(raw, p)) != digest(places):
+    if _normalize_snapshot_places(raw, p, places) is None:
         raise ProductError('maps_invalid_response', '地图原始响应与商家列表不一致', 502)
     requested_count = p.get('max_places', FAST_MAX_PLACES)
     coverage=result.get('coverage') or dict(requested_count=requested_count,returned_count=len(places),
         raw_occurrence_count=len(raw),unique_entity_count=len(places),duplicate_occurrence_count=0,
-        provider_depth=1,provider_mode='fast',truncated=False,stop_reason='upstream_exhausted',
+        provider_depth=1,provider_mode='fast',truncated=False,stop_reason='provider_response_ended',
         coverage_complete=False,coverage_status='not_independently_verified')
     if (not isinstance(coverage,dict) or coverage.get('returned_count')!=len(places)
             or coverage.get('raw_occurrence_count')!=len(raw)

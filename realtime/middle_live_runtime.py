@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta
+from itertools import cycle
 from pathlib import Path
 from uuid import uuid4
 
@@ -35,7 +36,7 @@ from .serp_worker import run_serp_campaign
 from .serp_fields import public_fields, result_items, normalize_serp_url
 from .proxy_pool import ProxyPool
 from .live_collection import (
-    COLLECTION_ERROR_CODES, RETRYABLE_COLLECTION_CODES, WEB_DELIVERY_RESERVE_SECONDS,
+    COLLECTION_ERROR_CODES, RETRYABLE_COLLECTION_CODES, FEED_DELIVERY_RESERVE_SECONDS, WEB_DELIVERY_RESERVE_SECONDS,
     WEBSITE_WEB_DELIVERY_RESERVE_SECONDS, WEBSITE_WEB_MIN_LIVE_SECONDS, WEBSITE_WEB_READBACK_RESERVE_SECONDS,
     WEB_RECOVERY_ROUNDS, WebRateWait, blocked_web_pages, can_deliver_web_results, check_collection, check_web_first_page, collection_error,
     needs_collection, pending_web_pages, recover_web_pages, retry_interval,
@@ -267,7 +268,7 @@ def collection_coverage(rows, requested, page_budget, delivered, *, deadline_exc
     expected = set(range(1, page_budget + 1))
     missing = sorted(expected - set(successful))
     empty = any(r.get('classification') == 'empty' for r in rows)
-    scope_complete = not deadline_exceeded and not missing
+    scope_complete = not missing
     reason = ('max_items_reached' if delivered >= requested else 'deadline_exceeded' if deadline_exceeded
               else 'empty_page' if empty
               else 'partial_failure' if failed
@@ -277,6 +278,8 @@ def collection_coverage(rows, requested, page_budget, delivered, *, deadline_exc
                 entity_unit='links', pages_searched=pages, page_budget=page_budget,
                 stop_reason=reason, has_more=None, deadline_exceeded=deadline_exceeded,
                 partial_failure=bool(failed), scope_complete=scope_complete,
+                quantity_fulfilled=delivered >= requested, scope_basis='configured_page_budget',
+                upstream_exhausted=None,
                 successful_pages=successful, failed_pages=failed, missing_pages=missing,
                 retry_recovered_pages=recovered, request_attempt_count=len(rows),
                 failure_observation='persisted_request_classifications',
@@ -308,12 +311,14 @@ def collection_result(state, document_ids):
     messages = state.get('messages') or ([state['message']] if 'message' in state else [])
     if messages:
         payload = messages[0]['content'].get('platform_payload') or {}
-        coverage = payload.get('collection_coverage')
         record_coverage = (payload.get('record') or {}).get('collection_coverage') or {}
+        coverage = payload.get('collection_coverage') or record_coverage
         if 'web_partial' in state or 'image_partial' in state or record_coverage.get('entity_unit') == 'trend_series':
             coverage = record_coverage
         if coverage:
             result.update(collection_coverage=coverage, stop_reason=coverage.get('stop_reason'))
+            if 'web_partial' in state and coverage.get('scope_complete') is False:
+                result['partial'] = True
     return result
 
 
@@ -419,8 +424,12 @@ def owned_claim_job(task, jobs, config):
 
 
 class LiveRunner:
-    def __init__(self, config, consumer_key, *, source=None):
-        self.config = replace(config, whale_supported_task_types=('live_query',),
+    def __init__(self, config, consumer_key, *, source=None, additional_sources=None):
+        task_types = tuple(kind for kind in ('live_query', 'keyword_search') if kind in config.whale_supported_task_types)
+        if not task_types:
+            raise ValueError('No supported collector task type configured')
+        self.live_enabled = 'live_query' in task_types
+        self.config = replace(config, whale_supported_task_types=task_types,
                               content_fetch_enabled=False, google_web_max_pages=1, google_web_pages_per_batch=1)
         self.store = ProductStore(config.database_url)
         self.links = CampaignStore(config.database_url, initialize=False)
@@ -428,11 +437,20 @@ class LiveRunner:
         self.source = source or {'google_search':'google_web', 'google_news':'google_news', 'google_trends':'google_trends'}.get(config.whale_source_platform)
         if self.source is None or SOURCE_PLATFORMS.get(self.source) != config.whale_source_platform:
             raise ValueError('Unsupported middle runner source')
+        self.additional_sources = dict(additional_sources or {})
+        if self.additional_sources and (self.source != 'google_web'
+                or set(self.additional_sources) - {'google_news', 'google_trends', 'google_maps'}):
+            raise ValueError('Additional sources must extend the Google Web collector')
+        if 'google_maps' in self.additional_sources and self.live_enabled and self.config.whale_dataset_id == 'validation_raw':
+            raise ValueError('Maps validation scope only supports keyword_search')
         self.collector = WhaleLinkClient(self.config, source=self.source,
-                                         search_snapshots=self.source == 'google_web')
-        self.middle = SearchMiddlePlatformClient(self.collector.base_url, consumer_key,
+                                         search_snapshots=self.source == 'google_web',
+                                         additional_sources=self.additional_sources)
+        self.middle = (SearchMiddlePlatformClient(self.collector.base_url, consumer_key,
                                                 source=self.source, dataset_id=config.whale_dataset_id)
-        self.reader = WhaleReadbackClient(self.collector.base_url, consumer_key, min_interval_seconds=2)
+                       if self.live_enabled else None)
+        self.reader = (WhaleReadbackClient(self.collector.base_url, consumer_key, min_interval_seconds=2)
+                       if self.live_enabled else None)
 
     def stop_campaign(self, state, status='canceled'):
         if state.get('local_campaign_id'):
@@ -463,6 +481,10 @@ class LiveRunner:
         # A platform control signal is not permission to finish a cancelled task.
         if result.get('control_signal', result.get('control')) in ('cancel', 'stop', 'pause'):
             raise ProductError('middle_controlled', '中台任务已暂停或取消', 409)
+        direct = getattr(self, 'direct', None)
+        if direct is not None:
+            direct.renew_keywords()
+            direct.renew_other_keywords()
 
     def fail_collection(self, job, state, code):
         try:
@@ -524,7 +546,9 @@ class LiveRunner:
         prioritize_coverage = self.source == 'google_web' and bool(job.get('queue_expires_at')) and not realtime_serp
         reserve = {'google_web': (WEBSITE_WEB_DELIVERY_RESERVE_SECONDS if prioritize_coverage
                                  else WEB_DELIVERY_RESERVE_SECONDS),
-                   'google_images': IMAGE_DELIVERY_RESERVE_SECONDS}
+                   'google_images': IMAGE_DELIVERY_RESERVE_SECONDS,
+                   'google_news': FEED_DELIVERY_RESERVE_SECONDS,
+                   'google_trends': FEED_DELIVERY_RESERVE_SECONDS}
         stop_at = job['deadline_at'].timestamp() - reserve.get(self.source, 0)
         if precollect:
             stop_at = min(stop_at, (job['enqueued_at'] + timedelta(seconds=REALTIME_COLLECTION_SECONDS)).timestamp())
@@ -557,7 +581,7 @@ class LiveRunner:
             resume = {'skip_web_pages': pages} if self.source == 'google_web' and pages else {}
             if getattr(self, 'proxy_pool', None) is not None:
                 resume['proxy_pool'] = self.proxy_pool
-            if self.source == 'google_web':
+            if self.source in ('google_web', 'google_news', 'google_trends'):
                 resume['collection_stop_at'] = stop_at
             if self.source in ('google_news', 'google_trends'):
                 def show_proxy_switch():
@@ -625,7 +649,7 @@ class LiveRunner:
             coverage['rate_limit_waits'] = state.get('web_rate_waits', 0)
             if state.get('web_recovery_stop_reason'):
                 coverage['recovery_stop_reason'] = state['web_recovery_stop_reason']
-            state['web_partial'] = 0 < count < spec['max_items']
+            state['web_partial'] = count < spec['max_items'] or not coverage['scope_complete']
         deep_images = self.source == 'google_images' and spec['max_items'] > DEFAULT_IMAGE_LIMIT
         if deep_images:
             state['image_partial'] = count < spec['max_items']
@@ -947,7 +971,7 @@ class LiveRunner:
             code = (state.get('collection_failure_code') or state.get('collection_retry_code')
                     if status['platform_status'] == 'failed' else None)
             self.store.finish(job['id'], 'failed' if status['platform_status']=='failed' else 'cancelled', state, code or 'middle_'+status['platform_status']); return
-        if self.source in ('google_web', 'google_images') and status.get('deadline_at') and status['platform_status'] not in ('succeeded','partial'):
+        if status.get('deadline_at') and status['platform_status'] not in ('succeeded','partial'):
             deadline = min(job['deadline_at'], datetime.fromisoformat(status['deadline_at']))
             if deadline <= now():
                 if state.get('task'):
@@ -963,9 +987,10 @@ class LiveRunner:
                     return
                 if not prepare_only:
                     self.collector.register()
+                capability_source = self.source if self.source in ('google_news', 'google_trends') else self.collector.source
                 claimed = self.collector.post('/v1/collection/tasks/claim', dict(agent_id=self.collector.agent_id,
                     supported_task_types=['live_query'], supported_platforms=[self.config.whale_source_platform],
-                    declared_capabilities=[*collector_capabilities(self.collector.source),
+                    declared_capabilities=[*collector_capabilities(capability_source),
                                            *(['body'] if self.source == 'google_web' else [])], limit=1)).get('tasks') or []
                 if not claimed:
                     if fast_path and not state.get('middle_claim_waiting'):
@@ -1149,6 +1174,79 @@ class LiveRunner:
         LOG.warning('middle job %s: %s %s', job['id'], type(exc).__name__,
                     getattr(exc, 'code', getattr(exc, 'status_code', '')))
 
+    def source_runners(self):
+        from .middle_direct import DirectTasks
+
+        direct_source = 'google_web' if SOURCE_PLATFORMS[self.source] == 'google_search' else self.source
+        middle = getattr(self, 'middle', None)
+        lookup = middle.collection_deadline if middle is not None else None
+        self.direct = DirectTasks(self.store.base, self.collector, source=direct_source,
+                                  config=self.config, deadline_lookup=lookup)
+        dispatch = {direct_source: self.direct}
+        runners = {self.source: self}
+        if direct_source == 'google_web' and getattr(self, 'live_enabled', True):
+            sibling = 'google_images' if self.source == 'google_web' else 'google_web'
+            runner = copy.copy(self)
+            runner.source = sibling
+            runner.middle = SearchMiddlePlatformClient(self.middle.base_url, self.middle._key,
+                source=sibling, dataset_id=self.config.whale_dataset_id)
+            runners[sibling] = runner
+            runners = {source: runners[source] for source in ('google_web', 'google_images')}
+        for source, (consumer_key, source_name) in getattr(self, 'additional_sources', {}).items():
+            if source == 'google_maps':
+                from .maps_provider import search
+                from .middle_maps_collector import MapsCollector
+                dataset = 'validation_raw' if self.config.whale_dataset_id == 'validation_raw' else 'google_maps_raw'
+                maps_config = replace(self.config, whale_source_platform=source, whale_dataset_id=dataset,
+                                      whale_source_name=source_name)
+                transport = self.collector
+                if self.live_enabled:
+                    transport = MapsCollector(self.collector.base_url, self.config.whale_collector_api_key,
+                                              agent_id=self.collector.agent_id, manage_agent=False,
+                                              supported_task_types=self.config.whale_supported_task_types)
+                dispatch[source] = DirectTasks(self.store.base, transport, source=source, config=maps_config, search=search)
+                continue
+            runner = copy.copy(self)
+            runner.source = source
+            runner.config = replace(self.config, whale_source_platform=SOURCE_PLATFORMS[source],
+                                    whale_source_name=source_name)
+            runner.middle = (SearchMiddlePlatformClient(self.collector.base_url, consumer_key,
+                source=source, dataset_id=runner.config.whale_dataset_id) if self.live_enabled else None)
+            runner.reader = (WhaleReadbackClient(self.collector.base_url, consumer_key, min_interval_seconds=2)
+                             if self.live_enabled else None)
+            lookup = runner.middle.collection_deadline if runner.middle is not None else None
+            runner.direct = DirectTasks(self.store.base, self.collector, source=source, config=runner.config,
+                                        deadline_lookup=lookup)
+            runners[source] = runner
+            dispatch[source] = runner.direct
+        serial_sources = {source: direct for source, direct in dispatch.items()
+                          if source != 'google_maps' or not self.live_enabled}
+        for source, direct in dispatch.items():
+            direct.keyword_peers = (tuple(peer for peer in serial_sources.values() if peer is not direct)
+                                    if source in serial_sources else ())
+        return runners, dispatch
+
+    def attach_maps(self, direct, resources):
+        from .google_local_jobs import LocalJobStore, SCHEMA
+        from .maps_worker import ParallelMapsRunner, config
+        from .middle_maps_runtime import MapsPhases
+        from .middle_platform_client import MapsMiddlePlatformClient
+
+        lanes = config().get('execution_concurrency', 1)
+        if type(lanes) is not int or not 1 <= lanes <= 100:
+            raise ValueError('Maps execution_concurrency must be an integer from 1 to 100')
+        consumer_key, _ = self.additional_sources['google_maps']
+        middle = MapsMiddlePlatformClient(self.collector.base_url, consumer_key)
+        direct.deadline_lookup = middle.collection_deadline
+        phases = MapsPhases(middle=middle, collector=direct.collector,
+                            save=LocalJobStore(self.store.base).save_middle_state,
+                            search=direct.search, manage_agent=False)
+        phases.direct = direct
+        with self.store.base.connect() as db:
+            db.execute(SCHEMA)
+        executor = resources.enter_context(ThreadPoolExecutor(max_workers=lanes, thread_name_prefix='maps'))
+        return ParallelMapsRunner(self.store.base, phases, direct, lanes, executor)
+
     def run(self):
         lanes = 1
         if SOURCE_PLATFORMS[self.source] == 'google_search':
@@ -1166,35 +1264,26 @@ class LiveRunner:
               ThreadPoolExecutor(max_workers=lanes, thread_name_prefix='live-collect') as collection,
               web_queue_listener(leader, self.source == 'google_web'),
               ExitStack() as inventory_context):
-            lock_id = {'google_search': 11, 'google_news': 12, 'google_trends': 13}[SOURCE_PLATFORMS[self.source]]
-            if not leader.execute('SELECT pg_try_advisory_lock(20261111,%s) acquired', (lock_id,)).fetchone()['acquired']:
-                raise RuntimeError('Middle runner is already running')
+            lock_ids = {'google_search': 11, 'google_news': 12, 'google_trends': 13, 'google_maps': 21}
+            platforms = {SOURCE_PLATFORMS.get(source, source)
+                         for source in (self.source, *getattr(self, 'additional_sources', {}))}
+            for lock_id in sorted(lock_ids[platform] for platform in platforms):
+                if not leader.execute('SELECT pg_try_advisory_lock(20261111,%s) acquired', (lock_id,)).fetchone()['acquired']:
+                    raise RuntimeError('Middle runner is already running')
             leader.commit()
             if lanes > 1:
                 self.collector.max_concurrency = lanes
             if self.source == 'google_web' and self.config.default_proxy_profile == 'private':
                 from .google_serp_egress import exit_inventory
                 inventory_context.enter_context(exit_inventory(self.proxy_pool, 'private'))
-            sources = ('google_web', 'google_images') if SOURCE_PLATFORMS[self.source] == 'google_search' else (self.source,)
-            runners = {}
-            for source in sources:
-                if source == self.source:
-                    runners[source] = self
-                    continue
-                runner = copy.copy(self)
-                runner.source = source
-                runner.middle = SearchMiddlePlatformClient(self.middle.base_url, self.middle._key,
-                    source=source, dataset_id=self.config.whale_dataset_id)
-                runners[source] = runner
-            from .middle_direct import DirectTasks
-            direct_source = 'google_web' if SOURCE_PLATFORMS[self.source] == 'google_search' else self.source
-            middle = getattr(self, 'middle', None)
-            lookup = middle.collection_deadline if middle is not None and direct_source == 'google_web' else None
-            self.direct = DirectTasks(self.store.base, self.collector, source=direct_source,
-                                      config=self.config, deadline_lookup=lookup)
-            for runner in runners.values():
-                runner.direct = self.direct
-            if self.source == 'google_web':
+            runners, dispatch = self.source_runners()
+            maps = maps_scheduler = maps_tick = None
+            if 'google_maps' in dispatch and getattr(self, 'live_enabled', True):
+                maps = self.attach_maps(dispatch.pop('google_maps'), inventory_context)
+                maps_scheduler = inventory_context.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix='maps-control'))
+                self.collector.max_concurrency = lanes + maps.lanes
+            direct_sources = cycle(dispatch)
+            if self.source == 'google_web' and getattr(self, 'live_enabled', True):
                 inventory_context.enter_context(self.realtime_precollection())
             registered = False
             LOG.info('middle live source=%s collection_slots=%s', self.source, lanes)
@@ -1246,35 +1335,45 @@ class LiveRunner:
                              AND response ? 'middle_query_id'
                              AND response->>'stage' IS DISTINCT FROM 'cancelled_synced'))
                         ORDER BY (status='queued' AND enqueued_at IS NULL),created_at,id
-                        LIMIT %s""", (list(sources), max(2 * lanes, 20))).fetchall()
+                        LIMIT %s""", (list(runners), max(2 * lanes, 20))).fetchall() if getattr(self, 'live_enabled', True) else []
                 active_ids = {job['id'] for job in jobs}
                 retry_delivery_at = {key: value for key, value in retry_delivery_at.items()
                                      if key in active_ids and value > time.monotonic()}
                 retry_collection_at = {key: value for key, value in retry_collection_at.items()
                                         if key in active_ids and value > time.monotonic()}
-                website_active = any(job['status'] in ('queued', 'running') for job in jobs)
+                website_platforms = {SOURCE_PLATFORMS[job['parameters'].get('source', 'google_web')]
+                                     for job in jobs if job['status'] in ('queued', 'running')}
                 if time.monotonic() >= next_heartbeat:
                     try:
                         if not registered:
                             self.collector.register()
                             registered = True
-                        load = len(collecting) + int(direct_dispatch is not None) if lanes > 1 else int(website_active)
+                        load = len(collecting) + int(direct_dispatch is not None) if lanes > 1 else int(bool(website_platforms))
+                        if maps is not None:
+                            load += len(maps.jobs) + len(maps.direct_jobs)
                         self.collector.heartbeat(load)
                         next_heartbeat = time.monotonic() + 15
                     except Exception as exc:
                         LOG.warning('middle collector heartbeat: %s', type(exc).__name__)
                         time.sleep(5)
                         continue
+                if maps is not None and (maps_tick is None or maps_tick.done()):
+                    if maps_tick is not None:
+                        maps.check_step(maps_tick)
+                    maps_tick = maps_scheduler.submit(maps.tick)
                 try:
                     if lanes == 1:
-                        if self.direct.poll(allow_claim=not website_active):
+                        source = next(direct_sources)
+                        if dispatch[source].poll(allow_claim=SOURCE_PLATFORMS.get(source, source) not in website_platforms):
                             time.sleep(2)
                             continue
                     elif direct_dispatch is None and len(collecting) < lanes:
                         # Already-claimed external tasks must not wait for all
                         # website workers to become idle before processing.
-                        if not website_active or self.direct.has_ready():
-                            direct_dispatch = collection.submit(self.direct.poll, allow_claim=not website_active,
+                        source = next(direct_sources)
+                        allow_claim = SOURCE_PLATFORMS.get(source, source) not in website_platforms
+                        if allow_claim or dispatch[source].has_ready():
+                            direct_dispatch = collection.submit(dispatch[source].poll, allow_claim=allow_claim,
                                                                 report_load=False)
                 except Exception as exc:
                     LOG.warning('direct dispatch: %s', type(exc).__name__)
@@ -1324,5 +1423,11 @@ class LiveRunner:
 
 if __name__ == '__main__':
     logging.basicConfig(level=logging.INFO)
-    key=Path(os.getenv('SEARCHFLOW_MIDDLE_CONSUMER_KEY_FILE','/app/state/private/middle-consumer-key')).read_text().strip()
-    LiveRunner(Config(),key,source=os.getenv('SEARCHFLOW_MIDDLE_SOURCE') or None).run()
+    config = Config()
+    live = 'live_query' in config.whale_supported_task_types
+    key = Path(os.getenv('SEARCHFLOW_MIDDLE_CONSUMER_KEY_FILE','/app/state/private/middle-consumer-key')).read_text().strip() if live else ''
+    additional = {}
+    if manifest := os.getenv('SEARCHFLOW_MIDDLE_ADDITIONAL_SOURCES_FILE'):
+        for source, settings in json.loads(Path(manifest).read_text()).items():
+            additional[source] = (Path(settings['consumer_key_file']).read_text().strip() if live else '', settings['source_name'])
+    LiveRunner(config,key,source=os.getenv('SEARCHFLOW_MIDDLE_SOURCE') or None, additional_sources=additional).run()

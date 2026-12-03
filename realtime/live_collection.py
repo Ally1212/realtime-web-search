@@ -1,4 +1,5 @@
 """Safe, durable failure information for the two live collection entry points."""
+import math
 import random
 import time
 from datetime import datetime
@@ -27,6 +28,7 @@ RATE_LIMIT_RETRY_SECONDS = 120
 def retry_interval(code):
     return RATE_LIMIT_RETRY_SECONDS if code == 'upstream_rate_limited' else RETRY_INTERVAL_SECONDS
 WEB_DELIVERY_RESERVE_SECONDS = 25
+FEED_DELIVERY_RESERVE_SECONDS = 25
 WEB_MAX_LIVE_SECONDS = 900
 WEBSITE_WEB_MIN_LIVE_SECONDS = 720
 WEBSITE_WEB_DELIVERY_RESERVE_SECONDS = 120
@@ -156,6 +158,12 @@ def blocked_web_pages(rows):
             or row.get('classification') == 'captcha' or row.get('error_code') in WEB_PERMANENT_BLOCK_CODES}
 
 
+def web_rate_retry_time(completed_at, rate_limits, *hints):
+    cooldown = RATE_LIMIT_RETRY_SECONDS * 2 ** min(rate_limits - 1, 2)
+    latest_hint = max((hint for hint in hints if type(hint) in (int, float) and math.isfinite(hint)), default=0)
+    return max(completed_at + cooldown, latest_hint)
+
+
 def web_rate_retry_at(rows):
     limited = [row for row in rows if row.get('classification') != 'captcha'
                and row.get('error_code') not in WEB_PERMANENT_BLOCK_CODES
@@ -168,10 +176,8 @@ def web_rate_retry_at(rows):
         return None
     if isinstance(completed, str):
         completed = datetime.fromisoformat(completed)
-    cooldown = 120 * 2 ** min(len(limited) - 1, 2)
     hints = [((row.get('response') or {}).get('web_rate_limit') or {}).get('retry_at') for row in limited]
-    latest_hint = max((hint for hint in hints if type(hint) in (int, float)), default=0)
-    return max(completed.timestamp() + cooldown, latest_hint)
+    return web_rate_retry_time(completed.timestamp(), len(limited), *hints)
 
 
 def web_page_samples(rows):

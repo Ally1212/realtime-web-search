@@ -91,6 +91,7 @@ def test_enabled_registration_and_claim_share_the_existing_google_platform(enabl
     runner = DirectTasks.__new__(DirectTasks)
     runner.base, runner.collector = MagicMock(), collector
     runner.platform, runner.source = 'google_search', 'google_web'
+    runner.config = config
     runner.ready_task = Mock(return_value=None)
     runner.base.connect.return_value.__enter__.return_value.execute.return_value.fetchone.return_value = None
     collector.post.return_value = {'tasks': []}

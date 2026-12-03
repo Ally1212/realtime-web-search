@@ -1,7 +1,7 @@
 import hashlib
 import json
 import os
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import sqlite3
@@ -13,11 +13,12 @@ from urllib.parse import parse_qs, urlsplit
 
 import requests
 
-from scripts.keyword_monitor_acceptance import verify_document, verify_rounds
+from scripts.keyword_monitor_acceptance import verify_document, verify_round_deliveries, verify_rounds
+from realtime import serp_worker
 from realtime.middle_keyword import CURSOR_PREFIX, KeywordTask, KeywordTaskError, build_message, read_news, timestamp
-from realtime.middle_keyword_publication import PublicationReader, publication_metadata
-from realtime.middle_keyword_runtime import Client, Journal, Runner, Settings, settings
-from realtime.discovery import GoogleBlocked
+from realtime.middle_keyword_publication import PublicationReader, outside_publication_period, publication_metadata
+from realtime.middle_keyword_runtime import Client, Journal, Runner, Settings, main, settings
+from realtime.discovery import GoogleBlocked, SearchDiscovery
 from realtime.middle_keyword_sources import SourceScanner, matches
 
 FIRST_SINCE = '2026-11-30T05:35:20.709041Z'
@@ -29,7 +30,11 @@ AGENT = 'fixture-agent'
 
 
 def web_discovery(count, *, deadline=None):
-    discovery = Mock(live_collection_stop_at=deadline)
+    discovery = SearchDiscovery(providers=('openserp',))
+    discovery.live_collection_stop_at = deadline
+    discovery.refresh_web_pages = range(1, 12)
+    discovery._attempt = Mock()
+    discovery.transport = Mock()
     discovery.transport.last_serp_response = {
         'upstream_metadata': {'organic_link_counts': {'observed': count, 'saved': count}},
     }
@@ -205,6 +210,70 @@ def runtime(fixture, *, timeout=5):
 
 
 class KeywordTests(unittest.TestCase):
+    def test_cooperative_captcha_persists_cooldown_without_blocking_existing_worker(self):
+        from realtime.middle_keyword import KeywordTaskDeferred
+        discovery = web_discovery(0)
+        discovery._attempt.side_effect = GoogleBlocked('google_captcha', captcha=True)
+        state, wait = {}, Mock()
+        scanner = SourceScanner('google_search', Mock(), wait=wait, defer_waits=True)
+        with patch('realtime.middle_keyword_sources.time.time', return_value=1000), \
+                self.assertRaises(KeywordTaskDeferred) as deferred:
+            scanner.web_page(discovery, 'fixtures', 2, state, 'fixtures:2', Mock(), Mock())
+        self.assertEqual(deferred.exception.retry_at, 2800)
+        self.assertEqual(state['web_failures']['fixtures:2']['retry_at'], 2800)
+        wait.assert_not_called()
+        self.assertEqual(discovery._attempt.call_count, 1)
+
+    def test_cooperative_403_retries_remain_bounded_across_worker_steps(self):
+        from realtime.middle_keyword import KeywordTaskDeferred
+        discovery = web_discovery(0)
+        discovery._attempt.side_effect = GoogleBlocked('google_http_403', 403)
+        scanner = SourceScanner('google_search', Mock(), defer_waits=True)
+        state = {}
+        for current in (1000, 1060):
+            with patch('realtime.middle_keyword_sources.time.time', return_value=current), \
+                    self.assertRaises(KeywordTaskDeferred):
+                scanner.web_page(discovery, 'fixtures', 2, state, 'fixtures:2', Mock(), Mock())
+        with patch('realtime.middle_keyword_sources.time.time', return_value=1180), \
+                self.assertRaises(KeywordTaskError) as rejected:
+            scanner.web_page(discovery, 'fixtures', 2, state, 'fixtures:2', Mock(), Mock())
+        self.assertTrue(rejected.exception.retry)
+        self.assertEqual(discovery._attempt.call_count, 3)
+
+    def test_once_runtime_polls_only_one_task_without_starting_a_loop(self):
+        for handled in (False, True):
+            with self.subTest(handled=handled), TemporaryDirectory() as directory:
+                path = Path(directory) / 'journal.sqlite3'
+                with patch('sys.argv', ['keyword', '--once', '--state', str(path)]), \
+                        patch.dict(os.environ, {'MARSYOO_KEYWORD_MODE': 'validation'}), \
+                        patch('realtime.middle_keyword_runtime.os.umask'), \
+                        patch('realtime.middle_keyword_runtime.settings', return_value=Settings(DATASET, KEY)), \
+                        patch('realtime.middle_keyword_runtime.Client') as client, \
+                        patch('realtime.middle_keyword_runtime.Runner') as runner, \
+                        patch('realtime.middle_keyword_runtime.sleep') as wait:
+                    client.return_value.preflight.return_value = {'ready': True}
+                    runner.return_value.tick.return_value = handled
+                    main()
+                    runner.return_value.tick.assert_called_once()
+                    client.return_value.register.assert_called_once()
+                    wait.assert_not_called()
+                self.assertEqual(json.loads(path.with_suffix('.status.json').read_text())['reason'], 'once_finished')
+
+    def test_once_runtime_does_not_retry_a_scope_failure(self):
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / 'journal.sqlite3'
+            with patch('sys.argv', ['keyword', '--once', '--state', str(path)]), \
+                    patch.dict(os.environ, {'MARSYOO_KEYWORD_MODE': 'validation'}), \
+                    patch('realtime.middle_keyword_runtime.os.umask'), \
+                    patch('realtime.middle_keyword_runtime.settings', return_value=Settings(DATASET, KEY)), \
+                    patch('realtime.middle_keyword_runtime.Client') as client, \
+                    patch('realtime.middle_keyword_runtime.sleep') as wait:
+                client.return_value.preflight.return_value = {'ready': False}
+                with self.assertRaisesRegex(ValueError, 'keyword_scope_not_ready'):
+                    main()
+                client.return_value.register.assert_not_called()
+                wait.assert_not_called()
+
     def test_keyword_payload_and_nanosecond_window(self):
         spec = KeywordTask.parse(task('terms', keywords=['other', 'fixtures']))
         self.assertEqual(spec.terms, ('fixtures', 'other'))
@@ -558,6 +627,8 @@ class KeywordTests(unittest.TestCase):
         incoming['source_platform'] = 'google_search'
         parsed = KeywordTask.parse(incoming)
         discovery = web_discovery(1)
+        discovery.refresh_web_pages = ()
+        discovery.cache_get = Mock()
         observed = Mock(url='https://example.org/web',
                         serp_fields={'title': 'Web title', 'published_at': '2026-11-30T05:37:40Z'})
         discovery._attempt.return_value = [observed]
@@ -567,11 +638,14 @@ class KeywordTests(unittest.TestCase):
         store.campaign.return_value = {'id': 'fixture-campaign'}
         state = {'campaign_id': 'fixture-campaign'}
         with patch('realtime.config.Config') as config, patch('realtime.campaign_store.CampaignStore', return_value=store), \
-                patch('realtime.serp_store.SerpStore'), patch('realtime.serp_worker.make_discovery', return_value=discovery):
+                patch('realtime.serp_store.SerpStore'), \
+                patch.object(serp_worker, 'make_discovery', return_value=discovery) as make_discovery:
             config.return_value.google_web_max_pages = 11
             scanner = SourceScanner('google_search', Mock())
             with patch('realtime.middle_keyword_sources.time.time', return_value=1000):
                 items = scanner.web(parsed, Mock(), set(), state, Mock())
+            self.assertTrue(make_discovery.call_args.kwargs['live_web_admission'])
+            discovery.cache_get.assert_not_called()
             self.assertEqual(len(items), 1)
             self.assertEqual(discovery.live_collection_stop_at, 1900)
             self.assertEqual([call.args[2] for call in discovery._attempt.call_args_list], list(range(1, 12)))
@@ -607,7 +681,7 @@ class KeywordTests(unittest.TestCase):
         store.connect.return_value.__exit__ = Mock(return_value=False)
         store.campaign.return_value = {'id': 'fixture-campaign'}
         with patch('realtime.config.Config') as config, patch('realtime.campaign_store.CampaignStore', return_value=store), \
-                patch('realtime.serp_store.SerpStore'), patch('realtime.serp_worker.make_discovery', return_value=discovery), \
+                patch('realtime.serp_store.SerpStore'), patch.object(serp_worker, 'make_discovery', return_value=discovery), \
                 runtime(fixture) as (runner, path, base):
             config.return_value.google_web_max_pages = 11
             runner.fetch = SourceScanner('google_search', Mock())
@@ -636,19 +710,29 @@ class KeywordTests(unittest.TestCase):
             self.assertEqual(len(fixture.documents), 2)
             result = fixture.completed[second['id']]
             self.assertEqual((result['collected_count'], result['ingested_count'], result['duplicate_count']), (2, 1, 1))
-            evidence = [dict(item, status='succeeded', created_at=item['payload']['until'],
-                             result=fixture.completed[item['id']]) for item in (first, second)]
-            self.assertEqual(verify_rounds(evidence)['pairs'], [[first['id'], second['id']]])
+            evidence = []
+            for item in (first, second):
+                result = fixture.completed[item['id']].copy()
+                result.update(result.pop('result'))
+                evidence.append(dict(item, status='succeeded', created_at=item['payload']['until'], result=result))
+            rounds = verify_rounds(evidence)
+            self.assertEqual(rounds['pairs'], [[first['id'], second['id']]])
 
-            receipt = first_state['receipts'][0]
-            endpoint = base + '/v1/documents/' + receipt['document_id']
             headers = {'Authorization': 'Bearer fixture-consumer'}
-            document = requests.get(endpoint, headers=headers, timeout=5).json()['document']
-            version = requests.get(endpoint + '/versions', headers=headers, timeout=5).json()['versions'][0]
-            content = requests.get(endpoint + '/content', params={'version_id': receipt['version_id']},
-                                   headers=headers, timeout=5).json()['content']
-            self.assertEqual(verify_document(document, version, content)['source_platform'], 'google_search')
-            self.assertEqual(document['source_url'], previous.url)
+            readbacks = {}
+            source_urls = set()
+            for receipt in second_state['receipts']:
+                endpoint = base + '/v1/documents/' + receipt['document_id']
+                document = requests.get(endpoint, headers=headers, timeout=5).json()['document']
+                version = requests.get(endpoint + '/versions', headers=headers, timeout=5).json()['versions'][0]
+                content = requests.get(endpoint + '/content', params={'version_id': receipt['version_id']},
+                                       headers=headers, timeout=5).json()['content']
+                readback = verify_document(document, version, content)
+                self.assertEqual(readback['source_platform'], 'google_search')
+                readbacks[receipt['document_id']] = readback
+                source_urls.add(document['source_url'])
+            self.assertEqual(verify_round_deliveries(rounds, readbacks.values()), sorted(readbacks))
+            self.assertEqual(source_urls, {previous.url, fresh.url})
 
     def test_web_query_version_discards_pages_from_the_old_date_operator_query(self):
         incoming = task('web-query-version')
@@ -667,7 +751,7 @@ class KeywordTests(unittest.TestCase):
             'web_failures': {'fixtures:2': {'reason': 'google_http_403'}},
         }
         with patch('realtime.config.Config') as config, patch('realtime.campaign_store.CampaignStore', return_value=store), \
-                patch('realtime.serp_store.SerpStore'), patch('realtime.serp_worker.make_discovery', return_value=discovery):
+                patch('realtime.serp_store.SerpStore'), patch.object(serp_worker, 'make_discovery', return_value=discovery):
             config.return_value.google_web_max_pages = 11
             SourceScanner('google_search', Mock()).web(parsed, Mock(), set(), state, Mock())
         self.assertEqual(state['web_query_version'], 'plain-keyword-v2')
@@ -698,7 +782,7 @@ class KeywordTests(unittest.TestCase):
         clock = [1000.]
         wait = Mock(side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay))
         with patch('realtime.config.Config') as config, patch('realtime.campaign_store.CampaignStore', return_value=store), \
-                patch('realtime.serp_store.SerpStore'), patch('realtime.serp_worker.make_discovery', return_value=discovery), \
+                patch('realtime.serp_store.SerpStore'), patch.object(serp_worker, 'make_discovery', return_value=discovery), \
                 patch('realtime.middle_keyword_sources.time.time', side_effect=lambda: clock[0]):
             config.return_value.google_web_max_pages = 11
             items = SourceScanner('google_search', Mock(), wait=wait).web(parsed, Mock(), set(), state, Mock())
@@ -718,7 +802,7 @@ class KeywordTests(unittest.TestCase):
         def attempt(provider, query, page):
             calls[page] = calls.get(page, 0) + 1
             if page == 2:
-                raise GoogleBlocked('google_http_403', 403)
+                raise GoogleBlocked('google_consent', 403)
             return [Mock(url=f'https://example.org/{page}',
                          serp_fields={'title': str(page), 'published_at': '2026-11-30T05:37:40Z'})]
 
@@ -727,13 +811,21 @@ class KeywordTests(unittest.TestCase):
         store.connect.return_value.__enter__ = Mock(return_value=Mock())
         store.connect.return_value.__exit__ = Mock(return_value=False)
         store.campaign.return_value = {'id': 'fixture-campaign'}
-        state = {'campaign_id': 'fixture-campaign'}
+        fixture = Fixture([incoming])
+        fixture.platform = 'google_search'
         with patch('realtime.config.Config') as config, patch('realtime.campaign_store.CampaignStore', return_value=store), \
-                patch('realtime.serp_store.SerpStore'), patch('realtime.serp_worker.make_discovery', return_value=discovery):
+                patch('realtime.serp_store.SerpStore'), patch.object(serp_worker, 'make_discovery', return_value=discovery), \
+                runtime(fixture) as (runner, _, _):
             config.return_value.google_web_max_pages = 11
-            with self.assertRaisesRegex(KeywordTaskError, 'google_search_page_unconfirmed') as failure:
-                SourceScanner('google_search', Mock(), wait=Mock()).web(parsed, Mock(), set(), state, Mock())
-        self.assertFalse(failure.exception.retry)
+            runner.fetch = SourceScanner('google_search', Mock(), wait=Mock())
+            self.assertTrue(runner.tick())
+            state = runner.journal.get(parsed.task_id)
+        failure = fixture.failures[parsed.task_id]
+        self.assertEqual(failure['message'], 'google_search_page_unconfirmed')
+        self.assertFalse(failure['retry'])
+        self.assertNotIn('checkpoint', state)
+        self.assertEqual(failure['result']['search_snapshot']['failed_pages'],
+                         [{'keyword': 'fixtures', 'page': 2, 'reason': 'google_consent'}])
         self.assertEqual(calls, {1: 1, 2: 1})
         self.assertEqual(state['web_failures']['fixtures:2']['attempts'], 1)
         self.assertEqual(state['web_pages']['fixtures:1'][0]['link'], 'https://example.org/1')
@@ -750,11 +842,416 @@ class KeywordTests(unittest.TestCase):
         self.assertEqual(sum(call.args[0] for call in wait.call_args_list), 275.5)
         self.assertLessEqual(max(call.args[0] for call in wait.call_args_list), 10)
 
+    def test_web_page_reuses_live_cooldown_for_consecutive_rate_limits(self):
+        discovery = web_discovery(0, deadline=2000)
+        discovery._attempt.side_effect = [
+            GoogleBlocked('google_http_429', 429, retry_after=1010),
+            GoogleBlocked('google_http_429', 429, retry_after=1140),
+            [],
+        ]
+        clock = [1000.]
+        attempt_times = []
+        next_attempt = discovery._attempt.side_effect
+
+        def attempt(*args):
+            attempt_times.append(clock[0])
+            outcome = next(next_attempt)
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+        discovery._attempt.side_effect = attempt
+        wait = Mock(side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay))
+        with patch('realtime.middle_keyword_sources.time.time', side_effect=lambda: clock[0]):
+            rows = SourceScanner('google_search', Mock(), wait=wait).web_page(
+                discovery, 'fixtures', 2, {}, 'fixtures:2', Mock(), Mock())
+        self.assertEqual(rows, [])
+        self.assertEqual(attempt_times, [1000., 1120., 1360.])
+
+    def test_web_403_reuses_continuous_page_backoff_and_preserves_completed_pages(self):
+        discovery = web_discovery(0, deadline=2000)
+        discovery._attempt.side_effect = [GoogleBlocked('google_http_403', 403), []]
+        clock = [1000.]
+        state = {'web_pages': {'fixtures:1': []}}
+        pulse = Mock()
+        wait = Mock(side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay))
+        with patch('realtime.middle_keyword_sources.time.time', side_effect=lambda: clock[0]):
+            rows = SourceScanner('google_search', Mock(), wait=wait).web_page(
+                discovery, 'fixtures', 2, state, 'fixtures:2', pulse, Mock())
+        self.assertEqual(rows, [])
+        self.assertEqual(clock[0], 1060.)
+        self.assertEqual([call.args[2] for call in discovery._attempt.call_args_list], [2, 2])
+        self.assertEqual(state['web_pages'], {'fixtures:1': []})
+        self.assertFalse(state['web_failures'])
+        self.assertGreater(pulse.call_count, 5)
+
+    def test_web_403_attempts_are_bounded_and_save_the_next_retry_time(self):
+        discovery = web_discovery(0, deadline=2000)
+        discovery._attempt.side_effect = GoogleBlocked('google_http_403', 403)
+        clock = [1000.]
+        state = {}
+        wait = Mock(side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay))
+        with patch('realtime.middle_keyword_sources.time.time', side_effect=lambda: clock[0]):
+            with self.assertRaises(KeywordTaskError) as failure:
+                SourceScanner('google_search', Mock(), wait=wait).web_page(
+                    discovery, 'fixtures', 2, state, 'fixtures:2', Mock(), Mock())
+        self.assertTrue(failure.exception.retry)
+        self.assertEqual(discovery._attempt.call_count, 3)
+        self.assertEqual(clock[0], 1180.)
+        self.assertEqual(state['web_failures']['fixtures:2']['retry_at'], 1420.)
+        self.assertEqual(state['web_failures']['fixtures:2']['request_failures'], 3)
+        self.assertNotIn('refused', state['web_failures']['fixtures:2'])
+        self.assertNotIn('checkpoint', state)
+
+    def test_web_403_cooldown_and_backoff_survive_reopening_journal(self):
+        discovery = web_discovery(0, deadline=1010)
+        discovery._attempt.side_effect = GoogleBlocked('google_http_403', 403)
+        clock = [1000.]
+        wait = Mock(side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay))
+        scanner = SourceScanner('google_search', Mock(), wait=wait)
+        with TemporaryDirectory() as directory, \
+                patch('realtime.middle_keyword_sources.time.time', side_effect=lambda: clock[0]):
+            path = Path(directory) / 'journal'
+            with closing(sqlite3.connect(path)) as db:
+                journal = Journal(db)
+                state = {'task': task('web-403-restart'), 'web_pages': {'fixtures:1': []}}
+                with self.assertRaises(KeywordTaskError) as failure:
+                    scanner.web_page(discovery, 'fixtures', 2, state, 'fixtures:2', Mock(), journal.save)
+                self.assertTrue(failure.exception.retry)
+            with closing(sqlite3.connect(path)) as db:
+                journal = Journal(db)
+                state = journal.active()
+                self.assertEqual(state['web_failures']['fixtures:2']['retry_at'], 1060.)
+                discovery.live_collection_stop_at = 2000
+                discovery._attempt.side_effect = [GoogleBlocked('google_http_403', 403), []]
+                self.assertEqual(scanner.web_page(
+                    discovery, 'fixtures', 2, state, 'fixtures:2', Mock(), journal.save), [])
+                self.assertEqual(clock[0], 1180.)
+                self.assertEqual(state['web_pages'], {'fixtures:1': []})
+
+    def test_legacy_terminal_403_remains_terminal_without_resetting_task_state(self):
+        discovery = web_discovery(0)
+        state = {'web_failures': {'fixtures:11': {'reason': 'google_http_403', 'refused': True}}}
+        with self.assertRaises(KeywordTaskError) as failure:
+            SourceScanner('google_search', Mock()).web_page(
+                discovery, 'fixtures', 11, state, 'fixtures:11', Mock(), Mock())
+        self.assertFalse(failure.exception.retry)
+        discovery._attempt.assert_not_called()
+
+    def test_web_waits_for_shared_query_lease_and_reads_fresh_observations(self):
+        discovery = web_discovery(0)
+        discovery.singleflight_acquirer = Mock(side_effect=[None, 'lease'])
+        discovery.singleflight_releaser = Mock()
+        discovery.cache_get = Mock()
+        discovery.cache_put = Mock()
+        discovery._attempt.return_value = []
+        clock = [1000.]
+        wait = Mock(side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay))
+        with patch('realtime.middle_keyword_sources.time.time', side_effect=lambda: clock[0]):
+            rows = SourceScanner('google_search', Mock(), wait=wait).web_page(
+                discovery, 'fixtures', 2, {}, 'fixtures:2', Mock(), Mock())
+        self.assertEqual(rows, [])
+        wait.assert_called_once_with(3)
+        self.assertEqual(discovery.singleflight_acquirer.call_count, 2)
+        key = discovery.singleflight_acquirer.call_args.args[0]
+        discovery.singleflight_releaser.assert_called_once_with(key, 'lease')
+        discovery._attempt.assert_called_once_with('openserp', 'fixtures', 2)
+        discovery.cache_get.assert_not_called()
+        discovery.cache_put.assert_not_called()
+
+    def test_web_waits_for_shared_admission(self):
+        for reason in ('google_proxy_unavailable', 'google_web_circuit_open'):
+            with self.subTest(reason=reason):
+                discovery = web_discovery(0, deadline=1600)
+                deferred = GoogleBlocked(reason)
+                if reason == 'google_proxy_unavailable':
+                    discovery._thread_state.proxy_wait_seconds = 300
+                else:
+                    deferred.retry_after_seconds = 300
+                discovery._attempt.side_effect = [deferred, []]
+                clock = [1000.]
+                wait = Mock(side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay))
+                state = {}
+                with patch('realtime.middle_keyword_sources.time.time', side_effect=lambda: clock[0]):
+                    rows = SourceScanner('google_search', Mock(), wait=wait).web_page(
+                        discovery, 'fixtures', 1, state, 'fixtures:1', Mock(), Mock())
+                self.assertEqual(rows, [])
+                self.assertEqual(clock[0], 1300.)
+                self.assertEqual(discovery._attempt.call_count, 2)
+                self.assertFalse(state['web_failures'])
+
+    def test_web_retains_shared_admission_wait_beyond_scan_budget(self):
+        discovery = web_discovery(0, deadline=1100)
+        deferred = GoogleBlocked('google_provider_cooling')
+        deferred.retry_after_seconds = 300
+        discovery._attempt.side_effect = [deferred, []]
+        clock = [1000.]
+        wait = Mock(side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay))
+        state = {}
+        with patch('realtime.middle_keyword_sources.time.time', side_effect=lambda: clock[0]):
+            with self.assertRaises(KeywordTaskError) as failure:
+                SourceScanner('google_search', Mock(), wait=wait).web_page(
+                    discovery, 'fixtures', 1, state, 'fixtures:1', Mock(), Mock())
+        self.assertTrue(failure.exception.retry)
+        self.assertEqual(state['web_failures']['fixtures:1']['retry_at'], 1300.)
+        discovery._attempt.assert_called_once()
+        wait.assert_not_called()
+
+    def test_web_capacity_waits_do_not_exhaust_request_retries(self):
+        discovery = web_discovery(0, deadline=2000)
+        deferred = GoogleBlocked('google_web_rate_wait')
+        deferred.retry_after_seconds = 100
+        discovery._attempt.side_effect = [deferred, deferred, deferred, []]
+        clock = [1000.]
+        pulse = Mock()
+        wait = Mock(side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay))
+        with patch('realtime.middle_keyword_sources.time.time', side_effect=lambda: clock[0]):
+            rows = SourceScanner('google_search', Mock(), wait=wait).web_page(
+                discovery, 'fixtures', 1, {}, 'fixtures:1', pulse, Mock())
+        self.assertEqual(rows, [])
+        self.assertEqual(clock[0], 1300.)
+        self.assertEqual(discovery._attempt.call_count, 4)
+        self.assertGreater(pulse.call_count, 30)
+
+    def test_web_transport_recovery_uses_existing_frontier_backoff(self):
+        discovery = web_discovery(0, deadline=2000)
+        discovery._attempt.side_effect = [GoogleBlocked('openserp_proxy_connect'), []]
+        clock = [1000.]
+        wait = Mock(side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay))
+        with patch('realtime.middle_keyword_sources.time.time', side_effect=lambda: clock[0]):
+            self.assertEqual(SourceScanner('google_search', Mock(), wait=wait).web_page(
+                discovery, 'fixtures', 2, {}, 'fixtures:2', Mock(), Mock()), [])
+        self.assertEqual(clock[0], 1060.)
+        self.assertEqual(discovery._attempt.call_count, 2)
+
+    def test_web_transport_backoff_survives_reopening_journal(self):
+        discovery = web_discovery(0, deadline=1010)
+        discovery._attempt.side_effect = GoogleBlocked('google_timeout')
+        clock = [1000.]
+        wait = Mock(side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay))
+        scanner = SourceScanner('google_search', Mock(), wait=wait)
+        with TemporaryDirectory() as directory, \
+                patch('realtime.middle_keyword_sources.time.time', side_effect=lambda: clock[0]):
+            path = Path(directory) / 'journal'
+            with closing(sqlite3.connect(path)) as db:
+                journal = Journal(db)
+                state = {'task': task('transport-restart')}
+                with self.assertRaises(KeywordTaskError):
+                    scanner.web_page(discovery, 'fixtures', 2, state, 'fixtures:2', Mock(), journal.save)
+            with closing(sqlite3.connect(path)) as db:
+                journal = Journal(db)
+                state = journal.active()
+                self.assertEqual(state['web_failures']['fixtures:2']['retry_at'], 1060.)
+                self.assertEqual(state['web_failures']['fixtures:2']['request_failures'], 1)
+                discovery.live_collection_stop_at = 2000
+                discovery._attempt.side_effect = [GoogleBlocked('google_timeout'), []]
+                self.assertEqual(scanner.web_page(
+                    discovery, 'fixtures', 2, state, 'fixtures:2', Mock(), journal.save), [])
+                self.assertEqual(clock[0], 1180.)
+                self.assertFalse(state['web_failures'])
+
+    def test_web_rate_limit_cooldown_survives_reopening_journal(self):
+        discovery = web_discovery(0, deadline=1100)
+        discovery._attempt.side_effect = GoogleBlocked('google_http_429', 429, retry_after=1010)
+        clock = [1000.]
+        wait = Mock(side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay))
+        scanner = SourceScanner('google_search', Mock(), wait=wait)
+        with TemporaryDirectory() as directory, \
+                patch('realtime.middle_keyword_sources.time.time', side_effect=lambda: clock[0]):
+            journal_path = Path(directory) / 'journal'
+            db = sqlite3.connect(journal_path)
+            journal = Journal(db)
+            state = {'task': task('web-rate-restart')}
+            with self.assertRaises(KeywordTaskError):
+                scanner.web_page(discovery, 'fixtures', 2, state, 'fixtures:2', Mock(), journal.save)
+            db.close()
+            reopened = sqlite3.connect(journal_path)
+            try:
+                journal = Journal(reopened)
+                state = journal.active()
+                self.assertEqual(state['web_failures']['fixtures:2']['rate_limits'], 1)
+                self.assertEqual(state['web_failures']['fixtures:2']['retry_at'], 1120)
+                discovery.live_collection_stop_at = 2000
+                discovery._attempt.side_effect = [GoogleBlocked('google_http_429', 429, retry_after=1130), []]
+                self.assertEqual(scanner.web_page(
+                    discovery, 'fixtures', 2, state, 'fixtures:2', Mock(), journal.save), [])
+                self.assertEqual(clock[0], 1360)
+                self.assertNotIn('fixtures:2', state['web_failures'])
+            finally:
+                reopened.close()
+        self.assertEqual(discovery._attempt.call_count, 3)
+
+    def test_web_scan_budget_expired_during_heartbeat_does_not_search(self):
+        discovery = web_discovery(0, deadline=1100)
+        clock = [1000.]
+        pulse = Mock(side_effect=lambda: clock.__setitem__(0, 1100.))
+        with patch('realtime.middle_keyword_sources.time.time', side_effect=lambda: clock[0]):
+            with self.assertRaises(KeywordTaskError) as failure:
+                SourceScanner('google_search', Mock()).web_page(
+                    discovery, 'fixtures', 2, {}, 'fixtures:2', pulse, Mock())
+        self.assertTrue(failure.exception.retry)
+        discovery._attempt.assert_not_called()
+
+    def test_web_captcha_is_not_retried_as_rate_limit(self):
+        discovery = web_discovery(0, deadline=2000)
+        challenge = GoogleBlocked('google_http_429', 429, captcha=True, retry_after=1300)
+        discovery._attempt.side_effect = [challenge, challenge]
+        clock = [1000.]
+        state = {}
+        wait = Mock(side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay))
+        scanner = SourceScanner('google_search', Mock(), wait=wait)
+        with patch('realtime.middle_keyword_sources.time.time', side_effect=lambda: clock[0]):
+            with self.assertRaises(KeywordTaskError) as failure:
+                scanner.web_page(discovery, 'fixtures', 2, state, 'fixtures:2', Mock(), Mock())
+        self.assertTrue(failure.exception.retry)
+        self.assertEqual(clock[0], 2800.)
+        self.assertEqual(state['web_failures']['fixtures:2']['reason'], 'google_captcha')
+        self.assertNotIn('refused', state['web_failures']['fixtures:2'])
+        self.assertEqual(state['web_failures']['fixtures:2']['retry_at'], 4600.)
+        self.assertNotIn('rate_limits', state['web_failures']['fixtures:2'])
+        self.assertEqual(discovery._attempt.call_count, 2)
+
+    def test_web_resumes_from_captcha_cooldown_after_restart(self):
+        from realtime.middle_keyword_runtime import LeaseLost
+        incoming = dict(task('web-captcha-restart'), source_platform='google_search')
+        parsed = KeywordTask.parse(incoming)
+        discovery = web_discovery(0)
+        discovery._attempt.side_effect = [[], GoogleBlocked('google_captcha', captcha=True),
+                                         [], [], [], GoogleBlocked('google_captcha', captcha=True), *([[]] * 7)]
+        store = Mock()
+        store.connect.return_value.__enter__ = Mock(return_value=Mock())
+        store.connect.return_value.__exit__ = Mock(return_value=False)
+        store.campaign.return_value = {'id': 'fixture-campaign'}
+        clock = [1000.]
+        pulse = Mock()
+
+        def wait(delay):
+            clock[0] += delay
+            pulse.side_effect = LeaseLost()
+
+        with patch('realtime.config.Config') as config, patch('realtime.campaign_store.CampaignStore', return_value=store), \
+                patch('realtime.serp_store.SerpStore'), patch.object(serp_worker, 'make_discovery', return_value=discovery), \
+                patch('realtime.middle_keyword_sources.time.time', side_effect=lambda: clock[0]), TemporaryDirectory() as directory:
+            config.return_value.google_web_max_pages = 11
+            path = Path(directory) / 'journal'
+            db = sqlite3.connect(path)
+            journal = Journal(db)
+            scanner = SourceScanner('google_search', Mock(), wait=wait)
+            state = {'task': incoming}
+            try:
+                with self.assertRaises(LeaseLost):
+                    scanner.web(parsed, pulse, set(), state, journal.save)
+            finally:
+                db.close()
+            db = sqlite3.connect(path)
+            try:
+                journal = Journal(db)
+                state = journal.active()
+                self.assertEqual(list(state['web_pages']), ['fixtures:1'])
+                self.assertEqual(state['web_failures']['fixtures:2']['retry_at'], 2800.)
+                self.assertNotIn('checkpoint', state)
+                self.assertEqual(discovery._attempt.call_count, 2)
+                pulse.side_effect = None
+                scanner = SourceScanner('google_search', Mock(), wait=lambda delay: clock.__setitem__(0, clock[0] + delay))
+                self.assertEqual(scanner.web(parsed, pulse, set(), state, journal.save), [])
+                self.assertEqual(clock[0], 4600.)
+                self.assertEqual(len(state['web_pages']), 11)
+                self.assertEqual([call.args[2] for call in discovery._attempt.call_args_list],
+                                 [1, 2, 2, 3, 4, 5, *range(5, 12)])
+                self.assertEqual(set(state['web_captcha_recoveries']), {'fixtures:2', 'fixtures:5'})
+            finally:
+                db.close()
+
+    def test_web_captcha_recovery_is_scoped_to_each_page(self):
+        discovery = web_discovery(0, deadline=2000)
+        challenge = GoogleBlocked('google_captcha', captcha=True)
+        discovery._attempt.side_effect = [challenge, [], challenge, []]
+        clock = [1000.]
+        state = {}
+        wait = Mock(side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay))
+        scanner = SourceScanner('google_search', Mock(), wait=wait)
+        with patch('realtime.middle_keyword_sources.time.time', side_effect=lambda: clock[0]):
+            self.assertEqual(scanner.web_page(discovery, 'fixtures', 3, state, 'fixtures:3', Mock(), Mock()), [])
+            self.assertEqual(scanner.web_page(discovery, 'fixtures', 5, state, 'fixtures:5', Mock(), Mock()), [])
+        self.assertEqual(clock[0], 4600.)
+        self.assertEqual(set(state['web_captcha_recoveries']), {'fixtures:3', 'fixtures:5'})
+        self.assertEqual([call.args[2] for call in discovery._attempt.call_args_list], [3, 3, 5, 5])
+
+    def test_web_captcha_recovery_migrates_legacy_page_without_blocking_other_pages(self):
+        discovery = web_discovery(0, deadline=2000)
+        discovery._attempt.side_effect = [GoogleBlocked('google_captcha', captcha=True), []]
+        clock = [1000.]
+        state = {'web_captcha_recovery': 'fixtures:3'}
+        wait = Mock(side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay))
+        with patch('realtime.middle_keyword_sources.time.time', side_effect=lambda: clock[0]):
+            self.assertEqual(SourceScanner('google_search', Mock(), wait=wait).web_page(
+                discovery, 'fixtures', 5, state, 'fixtures:5', Mock(), Mock()), [])
+        self.assertEqual(clock[0], 2800.)
+        self.assertEqual(set(state['web_captcha_recoveries']), {'fixtures:3', 'fixtures:5'})
+
+    def test_web_captcha_total_recovery_limit_does_not_issue_an_extra_request(self):
+        discovery = web_discovery(0, deadline=2000)
+        discovery._attempt.side_effect = GoogleBlocked('google_captcha', captcha=True)
+        state = {'web_captcha_recoveries': {f'other:{page}': 1 for page in range(1, 12)}}
+        wait = Mock(side_effect=AssertionError('must not wait beyond the recovery limit'))
+        with patch('realtime.middle_keyword_sources.time.time', return_value=1000):
+            with self.assertRaises(KeywordTaskError) as failure:
+                SourceScanner('google_search', Mock(), wait=wait).web_page(
+                    discovery, 'fixtures', 1, state, 'fixtures:1', Mock(), Mock())
+        self.assertTrue(failure.exception.retry)
+        self.assertNotIn('refused', state['web_failures']['fixtures:1'])
+        self.assertEqual(state['web_failures']['fixtures:1']['retry_at'], 2800.)
+        discovery._attempt.assert_called_once()
+        wait.assert_not_called()
+        discovery._attempt.side_effect = [[]]
+        discovery.live_collection_stop_at = 4000.
+        with patch('realtime.middle_keyword_sources.time.time', return_value=2800):
+            self.assertEqual(SourceScanner('google_search', Mock(), defer_waits=True).web_page(
+                discovery, 'fixtures', 1, state, 'fixtures:1', Mock(), Mock()), [])
+        self.assertEqual(discovery._attempt.call_count, 2)
+
+    def test_web_reclaimed_captcha_keeps_cooldown_and_confirmed_pages(self):
+        from realtime.middle_keyword import KeywordTaskDeferred
+        challenge = GoogleBlocked('google_captcha', captcha=True)
+        discovery = web_discovery(0, deadline=2000)
+        discovery._attempt.side_effect = [challenge, challenge, []]
+        clock = [1000.]
+        incoming = dict(task('web-retryable-captcha'), source_platform='google_search')
+        state = {'task': incoming, 'web_pages': {'fixtures:1': []}}
+        wait = lambda delay: clock.__setitem__(0, clock[0] + delay)
+        with TemporaryDirectory() as directory, \
+                patch('realtime.middle_keyword_sources.time.time', side_effect=lambda: clock[0]):
+            path = Path(directory) / 'journal'
+            with closing(sqlite3.connect(path)) as database:
+                journal = Journal(database)
+                with self.assertRaises(KeywordTaskError) as failure:
+                    SourceScanner('google_search', Mock(), wait=wait).web_page(
+                        discovery, 'fixtures', 2, state, 'fixtures:2', Mock(), journal.save)
+                self.assertTrue(failure.exception.retry)
+                journal.save(state, 'released')
+            with closing(sqlite3.connect(path)) as database:
+                journal = Journal(database)
+                resumed = journal.get(incoming['id'])
+                scanner = SourceScanner('google_search', Mock(), defer_waits=True)
+                discovery.live_collection_stop_at = 5500.
+                clock[0] = 3000.
+                with self.assertRaises(KeywordTaskDeferred) as deferred:
+                    scanner.web_page(discovery, 'fixtures', 2, resumed, 'fixtures:2', Mock(), journal.save)
+                self.assertEqual(deferred.exception.retry_at, 4600.)
+                self.assertEqual(discovery._attempt.call_count, 2)
+                clock[0] = 4600.
+                self.assertEqual(scanner.web_page(discovery, 'fixtures', 2, resumed,
+                                                 'fixtures:2', Mock(), journal.save), [])
+                self.assertEqual(discovery._attempt.call_count, 3)
+                self.assertEqual(resumed['web_pages'], {'fixtures:1': []})
+                self.assertNotIn('fixtures:2', resumed['web_failures'])
+                self.assertNotIn('checkpoint', resumed)
+
     def test_web_does_not_repeat_persisted_refusal_after_reopening_journal(self):
         incoming = task('web-refusal-restart')
         incoming['source_platform'] = 'google_search'
         discovery = web_discovery(0)
-        discovery._attempt.side_effect = GoogleBlocked('google_http_403', 403)
+        discovery._attempt.side_effect = GoogleBlocked('google_consent', 403)
         with TemporaryDirectory() as directory:
             path = Path(directory) / 'journal'
             db = sqlite3.connect(path)
@@ -793,7 +1290,7 @@ class KeywordTests(unittest.TestCase):
         discovery._attempt.assert_called_once_with('openserp', 'fixtures', 2)
 
     def test_web_page_keeps_retry_after_when_it_outlasts_the_scan(self):
-        discovery = Mock(live_collection_stop_at=1100)
+        discovery = web_discovery(0, deadline=1100)
         discovery._attempt.side_effect = GoogleBlocked('google_http_429', 429, retry_after=1275.5)
         wait, state = Mock(), {}
         scanner = SourceScanner('google_search', Mock(), wait=wait)
@@ -813,7 +1310,7 @@ class KeywordTests(unittest.TestCase):
             ({}, True),
         ):
             with self.subTest(metadata=metadata):
-                discovery = Mock(live_collection_stop_at=None)
+                discovery = web_discovery(0)
                 discovery.transport.last_serp_response = {'upstream_metadata': metadata}
                 discovery._attempt.return_value = []
                 state = {}
@@ -861,7 +1358,7 @@ class KeywordTests(unittest.TestCase):
         fixture.platform = 'google_search'
         publication_reader = Mock(return_value=None)
         with patch('realtime.config.Config') as config, patch('realtime.campaign_store.CampaignStore', return_value=store), \
-                patch('realtime.serp_store.SerpStore'), patch('realtime.serp_worker.make_discovery', return_value=discovery), \
+                patch('realtime.serp_store.SerpStore'), patch.object(serp_worker, 'make_discovery', return_value=discovery), \
                 patch('realtime.middle_keyword_sources.PublicationReader', return_value=publication_reader), \
                 runtime(fixture) as (runner, _, _):
             config.return_value.google_web_max_pages = 11
@@ -911,6 +1408,34 @@ class KeywordTests(unittest.TestCase):
         self.assertEqual(first['test'][0]['date'], date)
         self.assertEqual(reader.return_value.call_count, 1)
 
+    def test_web_completes_with_provably_old_day_only_results_still_in_snapshot(self):
+        incoming = dict(task('web-old-publication-day', max_items=3), source_platform='google_search')
+        verified = Mock(url='https://example.org/dated',
+                        serp_fields={'title': 'Dated', 'published_at': '2026-11-30T05:37:40Z'})
+        old = Mock(url='https://example.org/old', serp_fields={'title': 'Older result'})
+        discovery = web_discovery(2)
+        discovery._attempt.return_value = [verified, old]
+        store = Mock()
+        store.connect.return_value.__enter__ = Mock(return_value=Mock())
+        store.connect.return_value.__exit__ = Mock(return_value=False)
+        store.campaign.return_value = {'id': 'fixture-campaign'}
+        fixture = Fixture([incoming])
+        fixture.platform = 'google_search'
+        reader = Mock(return_value=('2025-11-20', 'publisher_article_published_time'))
+        with patch('realtime.config.Config') as config, patch('realtime.campaign_store.CampaignStore', return_value=store), \
+                patch('realtime.serp_store.SerpStore'), patch.object(serp_worker, 'make_discovery', return_value=discovery), \
+                patch('realtime.middle_keyword_sources.PublicationReader', return_value=reader), \
+                runtime(fixture) as (runner, _, _):
+            config.return_value.google_web_max_pages = 11
+            runner.fetch = SourceScanner('google_search', Mock())
+            self.assertTrue(runner.tick())
+        self.assertEqual(fixture.failures, {})
+        completed = fixture.completed[incoming['id']]
+        self.assertEqual(completed['checkpoint']['high_watermark'], incoming['payload']['until'])
+        self.assertEqual(completed['result']['search_snapshot']['observed_count'], 22)
+        self.assertEqual(completed['collected_count'], 1)
+        self.assertEqual([row['content']['source_url'] for row in fixture.submissions], ['https://example.org/dated'])
+
     def test_web_publications_use_three_bounded_workers_without_reordering(self):
         together = Barrier(3, timeout=1)
         date_value = '2026-11-30T05:37:40Z'
@@ -929,6 +1454,92 @@ class KeywordTests(unittest.TestCase):
         self.assertTrue(all(item['date'] == date_value for item in rows['fixtures']))
         self.assertEqual(set(state['web_publications']), set(links))
 
+    def test_publisher_day_can_exclude_old_results_without_inventing_a_timestamp(self):
+        link = 'https://example.org/news'
+        body = '<head><meta property="article:published_time" content="November 20, 2025"></head>'
+        evidence = publication_metadata(body, link, allow_day=True)
+        self.assertEqual(evidence, ('2025-11-20', 'publisher_article_published_time'))
+        self.assertIsNone(publication_metadata(body, link))
+        window = timestamp('2026-11-30T00:00:00Z'), timestamp('2026-12-01T00:00:00Z')
+        dated = {'link': 'https://example.org/dated', 'published_at': '2026-11-30T05:37:40Z'}
+        old = {'link': link}
+        uncertain = {'link': 'https://example.org/timezone-unknown'}
+        state = {'web_publications': {link: evidence,
+                    uncertain['link']: ('2026-11-29', 'publisher_article_published_time')}}
+        rows = {'fixtures': [old, uncertain, dated]}
+        SourceScanner.web_publications(rows, state, Mock(), Mock(), window=window)
+        self.assertEqual([row['link'] for row in rows['fixtures']], [uncertain['link'], dated['link']])
+        self.assertEqual(rows['fixtures'][0]['date'], '2026-11-29')
+        with self.assertRaises(ValueError):
+            timestamp(rows['fixtures'][0]['date'])
+
+    def test_publisher_day_exclusion_keeps_timezone_boundary_uncertainty(self):
+        since = timestamp('2026-11-30T00:00:00Z')
+        until = timestamp('2026-12-01T00:00:00Z')
+        for value, excluded in [('2026-11-28', True), ('2026-11-29', False),
+                                ('2026-11-30', False), ('2026-12-01', False),
+                                ('2026-12-02', True), ('2026-02-30', False),
+                                ('November 20, 2025', False), (None, False),
+                                ('2026-11-30T05:37:40Z', False)]:
+            with self.subTest(value=value):
+                self.assertEqual(outside_publication_period(value, since, until), excluded)
+        self.assertFalse(outside_publication_period('2026-11-28', since - 1, until))
+        self.assertFalse(outside_publication_period('2026-12-02', since, until + 1))
+
+    def test_publisher_day_evidence_is_reused_but_conflicts_are_rejected(self):
+        link = 'https://example.org/news'
+        body = '<head><meta property="article:published_time" content="2025-11-20"></head>'
+        conflicting = body.replace('</head>',
+                                  '<meta property="article:published_time" content="2026-11-30"></head>')
+        self.assertIsNone(publication_metadata(conflicting, link, allow_day=True))
+        self.assertIsNone(publication_metadata(body.replace('2025-11-20', '2025-02-30'), link, allow_day=True))
+        evidence = publication_metadata(body, link, allow_day=True)
+        window = timestamp('2026-11-30T00:00:00Z'), timestamp('2026-12-01T00:00:00Z')
+        state = {}
+        with patch('realtime.middle_keyword_sources.PublicationReader', return_value=Mock(return_value=evidence)) as reader:
+            first = {'fixtures': [{'link': link}]}
+            SourceScanner.web_publications(first, state, Mock(), Mock(), window=window)
+            restored = {'fixtures': [{'link': link}]}
+            SourceScanner.web_publications(restored, json.loads(json.dumps(state)), Mock(), Mock(), window=window)
+            self.assertEqual(reader.return_value.call_count, 1)
+            self.assertEqual(first, restored)
+            self.assertEqual(restored['fixtures'], [])
+            without_window = {'fixtures': [{'link': link}]}
+            SourceScanner.web_publications(without_window, state, Mock(), Mock())
+            self.assertEqual(without_window['fixtures'][0]['date'], '2025-11-20')
+
+    def test_publisher_compact_offset_keeps_exact_publication_and_agrees_with_jsonld(self):
+        link = 'https://example.org/article'
+        compact = '2026-11-29T22:37:15.123456789-0700'
+        equivalent = '2026-11-30T05:37:15.123456789Z'
+        body = f'''<head><meta property="article:published_time" content="{compact}">
+            <script type="application/ld+json">{{"@type":"Article","url":"{link}",
+            "datePublished":"{equivalent}"}}</script></head>'''
+        evidence = publication_metadata(body, link)
+        self.assertEqual(evidence, ('2026-11-29T22:37:15.123456789-07:00', 'publisher_article_published_time'))
+        self.assertEqual(timestamp(evidence[0]), timestamp(equivalent))
+        self.assertIsNone(publication_metadata(body.replace('22:37:15', '22:37:16'), link))
+        self.assertIsNone(publication_metadata(body.replace('-0700', '-2460'), link))
+
+    def test_publisher_month_only_excludes_whole_periods_outside_the_window(self):
+        link = 'https://example.org/article'
+        body = '<head><meta property="article:published_time" content="2026-10"></head>'
+        self.assertIsNone(publication_metadata(body, link))
+        evidence = publication_metadata(body, link, allow_day=True)
+        self.assertEqual(evidence, ('2026-10', 'publisher_article_published_time'))
+        self.assertIsNone(publication_metadata(body.replace('2026-10', '2026-13'), link, allow_day=True))
+        state = {'web_publications': {link: evidence}}
+        end = timestamp('2026-11-27T00:00:00Z')
+        for start, expected in [('2026-11-02T00:00:00Z', []),
+                                ('2026-11-01T23:59:59.999999999Z', ['2026-10']),
+                                ('2026-10-31T00:00:00Z', ['2026-10'])]:
+            with self.subTest(start=start):
+                rows = {'fixtures': [{'link': link}]}
+                SourceScanner.web_publications(rows, state, Mock(), Mock(), window=(timestamp(start), end))
+                self.assertEqual([row['date'] for row in rows['fixtures']], expected)
+        with self.assertRaises(ValueError):
+            timestamp(evidence[0])
+
     def test_web_publication_accepts_only_the_page_own_schema_publication(self):
         link = 'https://example.org/research/project/'
         date = '2026-11-27T08:27:35+00:00'
@@ -941,6 +1552,47 @@ class KeywordTests(unittest.TestCase):
         self.assertIsNone(publication_metadata(body.replace(link, 'https://example.org/another'), link))
         self.assertIsNone(publication_metadata(body.replace('datePublished', 'dateModified'), link))
 
+    def test_web_publication_reads_explicit_page_article_microdata(self):
+        link = 'https://example.org/research'
+        date = '2026-11-27T08:27:35+00:00'
+        related_date = '2026-11-29T08:00:00Z'
+        body = f'''<html><head><link rel="canonical" href="/edition"></head><body>
+            <article itemscope itemtype="https://schema.org/AnalysisNewsArticle" itemid="/edition">
+                <time itemprop="datePublished" datetime="{date}"></time>
+                <section itemscope itemtype="https://schema.org/Article" itemid="/related">
+                    <meta itemprop="datePublished" content="{related_date}">
+                </section>
+            </article></body></html>'''
+        self.assertEqual(publication_metadata(body, link), (date, 'publisher_article_microdata'))
+        self.assertIsNone(publication_metadata(body.replace('itemid="/edition"', 'itemid="/other"'), link))
+        ambiguous = body.replace('</head>',
+            f'<meta property="article:published_time" content="{related_date}"></head>')
+        self.assertIsNone(publication_metadata(ambiguous, link))
+
+    def test_web_publication_reads_explicit_publisher_date_attributes(self):
+        link = 'https://example.org/research'
+        published = '2026-11-27T08:27:35+00:00'
+        body = f'<head><meta name="pubdate" content="{published}"></head>'
+        self.assertEqual(publication_metadata(body, link), (published, 'publisher_pubdate'))
+        article_body = ('<article><h1>Research</h1><p class="article__authors-date">'
+                        '<span class="article__date">November&nbsp;20,&nbsp;2025</span></p></article>')
+        self.assertEqual(publication_metadata(article_body, link, allow_day=True),
+                         ('2025-11-20', 'publisher_article_date'))
+        with self.assertRaises(ValueError):
+            timestamp(publication_metadata(article_body, link, allow_day=True)[0])
+        self.assertIsNone(publication_metadata(article_body, link))
+        unrelated = '<body><p class="article__date">November 20, 2025</p><h1>Research</h1></body>'
+        self.assertIsNone(publication_metadata(unrelated, link, allow_day=True))
+        ambiguous = body + article_body
+        self.assertIsNone(publication_metadata(ambiguous, link, allow_day=True))
+
+    def test_web_publication_accepts_named_news_article_subtypes(self):
+        link = 'https://example.org/research'
+        date = '2026-11-27T08:27:35+00:00'
+        body = f'''<script type="application/ld+json">{{"@type":"https://schema.org/AnalysisNewsArticle",
+            "url":"{link}","datePublished":"{date}"}}</script>'''
+        self.assertEqual(publication_metadata(body, link), (date, 'publisher_article_jsonld'))
+
     def test_publisher_reader_rejects_non_public_resolution_before_connecting(self):
         mixed_addresses = [(None, None, None, None, (address, 443))
                            for address in ('93.184.216.34', '10.0.0.7')]
@@ -948,3 +1600,161 @@ class KeywordTests(unittest.TestCase):
                 patch('realtime.middle_keyword_publication.HTTPSConnectionPool') as pool:
             self.assertIsNone(PublicationReader()('https://publisher.example/news', 100))
             pool.assert_not_called()
+
+    def test_publisher_reader_follows_same_origin_redirect_and_uses_final_page_identity(self):
+        published = '2026-11-30T05:37:40Z'
+        article = ('<head><script type="application/ld+json">'
+                   '{"@type":"WebPage","url":"https://publisher.example/news/",'
+                   f'"datePublished":"{published}"}}'
+                   '</script></head>').encode()
+        responses = []
+        for status, headers, body in [(404, {}, b''),
+                (301, {'Location': '/news/'}, b''),
+                (200, {'Content-Type': 'text/html'}, article)]:
+            response = Mock(status=status, headers=headers)
+            response.read1.side_effect = [body, b'']
+            response.__enter__ = Mock(return_value=response)
+            response.__exit__ = Mock(return_value=False)
+            responses.append(response)
+        pool = Mock()
+        pool.urlopen.side_effect = responses
+        addresses = [(None, None, None, None, ('93.184.216.34', 443))]
+        with patch('realtime.middle_keyword_publication.socket.getaddrinfo', return_value=addresses), \
+                patch('realtime.middle_keyword_publication.HTTPSConnectionPool') as constructor, \
+                patch('realtime.middle_keyword_publication.monotonic', return_value=1):
+            constructor.return_value.__enter__.return_value = pool
+            actual = PublicationReader()('https://publisher.example/news', 100)
+        self.assertEqual(actual, (published, 'publisher_webpage_jsonld'))
+        self.assertEqual([call.args[1] for call in pool.urlopen.call_args_list], ['/robots.txt', '/news', '/news/'])
+        self.assertTrue(all(call.kwargs['redirect'] is False for call in pool.urlopen.call_args_list))
+
+    def test_crossref_confirms_only_explicit_doi_publication_days(self):
+        from realtime.middle_keyword_publication import crossref_publication_day, doi_from_publication_url
+
+        doi = '10.1002/aenm.71689'
+        for url in (
+            f'https://doi.org/{doi}',
+            f'https://advanced.onlinelibrary.wiley.com/doi/10.1002%2Faenm.71689',
+        ):
+            self.assertEqual(doi_from_publication_url(url), doi)
+        self.assertEqual(doi_from_publication_url('https://iopscience.iop.org/article/10.1088/1742-6596/2310/1/012037/pdf'),
+                         '10.1088/1742-6596/2310/1/012037')
+        springer_doi = '10.1007/s41918-024-00215-y'
+        self.assertEqual(doi_from_publication_url(f'https://link.springer.com/article/{springer_doi}'),
+                         springer_doi)
+        for url in (
+            f'https://example.org/doi/{doi}', f'https://doi.org.evil.example/{doi}',
+            'https://doi.org/10.1002/aenm.71689%2f..', f'https://user@doi.org/{doi}',
+            f'https://link.springer.com/chapter/{springer_doi}',
+            f'https://link.springer.com.example.org/article/{springer_doi}',
+        ):
+            self.assertIsNone(doi_from_publication_url(url))
+        document = dict(source='Crossref', DOI=doi.upper(), type='journal-article',
+                        issued={'date-parts': [[2026, 10, 14]]},
+                        **{'published-online': {'date-parts': [[2026, 10, 14]]},
+                           'published-print': {'date-parts': [[2026, 11]]}})
+        self.assertEqual(crossref_publication_day({'message': document}, doi), '2026-10-14')
+        for changes in (
+            {'DOI': '10.1002/other'}, {'type': 'book'},
+            {'issued': {'date-parts': [[2026, 10]]}},
+            {'published-online': {'date-parts': [[2026, 10, 22]]}},
+            {'source': 'other'},
+        ):
+            self.assertIsNone(crossref_publication_day({'message': document | changes}, doi))
+
+    def test_crossref_only_removes_proven_older_rows(self):
+        from realtime.middle_keyword_sources import SourceScanner
+
+        old, in_window, later = ('https://doi.org/10.1000/old', 'https://doi.org/10.1000/new',
+                                 'https://doi.org/10.1000/later')
+        rows = {'batteries': [dict(link=link) for link in (old, in_window, later)]}
+        state = {'web_publications': {old: ('2026-11-10', 'crossref_issued_day'),
+                                      in_window: ('2026-11-29', 'crossref_issued_day'),
+                                      later: ('2027-01-01', 'crossref_issued_day')}}
+        window = timestamp('2026-11-26T00:00:00Z'), timestamp('2026-12-03T00:00:00Z')
+        SourceScanner.web_publications(rows, state, Mock(), Mock(), window=window)
+        self.assertEqual([row['link'] for row in rows['batteries']], [in_window, later])
+
+    def test_crossref_reuses_bounded_reader_and_task_snapshot(self):
+        from realtime.middle_keyword_publication import PublicationReader
+        from realtime.middle_keyword_sources import SourceScanner
+
+        doi = '10.1007/s41918-024-00215-y'
+        link = f'https://link.springer.com/article/{doi}'
+        rows = {'one': [dict(link=link)], 'two': [dict(link=link)]}
+        old = {'date-parts': [[2026, 11, 10]]}
+        response = {'message': {'DOI': doi, 'source': 'Crossref', 'type': 'journal-article',
+                                'issued': old, 'published-online': old}}
+        state = {}
+        window = timestamp('2026-11-26T00:00:00Z'), timestamp('2026-12-03T00:00:00Z')
+        with patch.object(PublicationReader, '__call__', return_value=None), \
+             patch.object(PublicationReader, 'crossref_next_request', 0.0), \
+             patch.object(PublicationReader, 'read', return_value=(200, 'application/json', json.dumps(response))) as read:
+            SourceScanner.web_publications(rows, state, Mock(), Mock(), window=window)
+        self.assertEqual(rows, {'one': [], 'two': []})
+        self.assertEqual(state['web_publications'], {link: ('2026-11-10', 'crossref_issued_day')})
+        read.assert_called_once()
+        self.assertEqual(read.call_args.args[1:3], ('api.crossref.org', '/works/' + doi))
+        self.assertEqual(read.call_args.kwargs['media_types'], ('application/json',))
+
+    def test_publisher_reader_refuses_cross_origin_and_disallowed_redirects(self):
+        for location, disallowed in [('https://elsewhere.example/news', False),
+                                     ('/private/news', True), ('//elsewhere.example/news', False)]:
+            with self.subTest(location=location):
+                final = Mock(status=200, headers={'Content-Type': 'text/html'})
+                final.read1.return_value = b''
+                final.__enter__ = Mock(return_value=final)
+                final.__exit__ = Mock(return_value=False)
+                redirect = Mock(status=302, headers={'Location': location})
+                redirect.__enter__ = Mock(return_value=redirect)
+                redirect.__exit__ = Mock(return_value=False)
+                robots = Mock(status=404, headers={})
+                robots.read1.return_value = b''
+                robots.__enter__ = Mock(return_value=robots)
+                robots.__exit__ = Mock(return_value=False)
+                pool = Mock()
+                pool.urlopen.side_effect = [robots, redirect, final]
+                addresses = [(None, None, None, None, ('93.184.216.34', 443))]
+                with patch('realtime.middle_keyword_publication.socket.getaddrinfo', return_value=addresses), \
+                        patch('realtime.middle_keyword_publication.HTTPSConnectionPool') as constructor, \
+                        patch('realtime.middle_keyword_publication.RobotFileParser') as parser, \
+                        patch('realtime.middle_keyword_publication.monotonic', return_value=1):
+                    constructor.return_value.__enter__.return_value = pool
+                    parser.return_value.can_fetch.side_effect = lambda agent, url: not (disallowed and url.endswith('/private/news'))
+                    self.assertIsNone(PublicationReader()('https://publisher.example/news', 100))
+                self.assertEqual(len(pool.urlopen.call_args_list), 2)
+                self.assertEqual(pool.urlopen.call_args_list[-1].args[1], '/news')
+
+    def test_canonical_primary_article_can_declare_a_visible_publication_day(self):
+        link = 'https://www.surrey.ac.uk/news/battery-research'
+        body = (f'<head><link rel="canonical" href="{link}"></head><main><article>'
+                '<div><div class="date-publish text-dark-gray">Published: 21 October 2026</div>'
+                '<h1>Battery research</h1></div></article></main>')
+        self.assertEqual(publication_metadata(body, link, allow_day=True),
+                         ('2026-10-21', 'publisher_visible_publication_day'))
+        self.assertIsNone(publication_metadata(body, link))
+        self.assertIsNone(publication_metadata(body.replace('Published:', 'Updated:'), link, allow_day=True))
+        self.assertIsNone(publication_metadata(body.replace('www.surrey.ac.uk', 'example.com'), link, allow_day=True))
+        self.assertIsNone(publication_metadata(body.replace('<h1>', '</div><div><h1>'), link, allow_day=True))
+        self.assertIsNone(publication_metadata(body.replace('<h1>', '<h1>Other</h1><h1>'), link, allow_day=True))
+        self.assertIsNone(publication_metadata(body.replace(link, 'https://www.surrey.ac.uk:invalid/'), link, allow_day=True))
+        different = body.replace('<h1>', '<div class="date-publish">Published: 22 October 2026</div><h1>')
+        self.assertIsNone(publication_metadata(different, link, allow_day=True))
+
+    def test_publisher_reader_obeys_robots_and_https_only(self):
+        addresses = [(None, None, None, None, ('93.184.216.34', 443))]
+        with patch('realtime.middle_keyword_publication.socket.getaddrinfo', return_value=addresses), \
+                patch('realtime.middle_keyword_publication.HTTPSConnectionPool') as constructor, \
+                patch('realtime.middle_keyword_publication.RobotFileParser') as parser, \
+                patch('realtime.middle_keyword_publication.monotonic', return_value=1):
+            constructor.return_value.__enter__.return_value = pool = Mock()
+            robots = Mock(status=404, headers={})
+            robots.read1.return_value = b''
+            robots.__enter__ = Mock(return_value=robots)
+            robots.__exit__ = Mock(return_value=False)
+            pool.urlopen.return_value = robots
+            parser.return_value.can_fetch.return_value = False
+            self.assertIsNone(PublicationReader()('https://publisher.example/news', 100))
+            self.assertEqual(len(pool.urlopen.call_args_list), 1)
+            self.assertIsNone(PublicationReader()('http://publisher.example/news', 100))
+            self.assertIsNone(PublicationReader()('https://publisher.example:8443/news', 100))

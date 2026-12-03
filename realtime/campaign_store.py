@@ -17,11 +17,18 @@ from .search_budget import SCHEMA as SEARCH_BUDGET_SCHEMA
 
 
 CAMPAIGN_SOURCES = ("google_web", "google_news", "google_trends", "rss")
+GOOGLE_PAGE_COOLDOWN_SECONDS = 1800
 
 _POOLS: dict[tuple[str, int, int], ConnectionPool[Any]] = {}
 _POOLS_LOCK = threading.Lock()
 _INITIALIZED_DSNS: set[str] = set()
 _INITIALIZE_LOCK = threading.Lock()
+
+
+def google_page_retry_delay(attempts: int, *, error: str | None = None) -> float:
+    if error == 'google_http_403':
+        return min(60 * (2 ** min(attempts - 1, 4)), 900)
+    return min(60 * (2 ** min(attempts - 1, 6)), 3600)
 
 
 def _shared_pool(dsn: str) -> ConnectionPool[Any]:
@@ -1163,9 +1170,8 @@ class CampaignStore:
                 }
                 exit_blocked = str(error or "") == "google_http_403"
                 limited = globally_limited or exit_blocked
-                delay = (1800 if globally_limited else
-                         min(60 * (2 ** min(attempts - 1, 4)), 900) if exit_blocked else
-                         min(60 * (2 ** min(attempts - 1, 6)), 3600))
+                delay = (GOOGLE_PAGE_COOLDOWN_SECONDS if globally_limited else
+                         google_page_retry_delay(attempts, error=str(error or '')))
                 if error == "google_query_inflight":
                     delay = 3
                 state = "cooling" if limited else ("failed" if attempts >= 8 else "pending")

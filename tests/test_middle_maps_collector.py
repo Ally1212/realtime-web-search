@@ -6,6 +6,33 @@ from realtime.product import ProductError
 
 
 class MapsCollectorTests(unittest.TestCase):
+    def test_existing_maps_collector_can_advertise_both_modes_without_new_identity(self):
+        session = Mock()
+        session.get.return_value = Mock(status_code=200, json=lambda: dict(
+            agent_id='same-maps-agent', allowed_platforms=['google_maps'],
+            allowed_dataset_ids=['google_maps_raw'], allowed_task_types=['live_query', 'keyword_search']))
+        session.post.return_value = Mock(status_code=200, json=lambda: {'agent_id': 'same-maps-agent'})
+        client = MapsCollector('https://middle.test', 'private-key', session=session,
+                               supported_task_types=('live_query', 'keyword_search'))
+        client.register()
+        self.assertEqual(session.post.call_args.kwargs['json']['supported_task_types'],
+                         ['live_query', 'keyword_search'])
+        self.assertEqual(client.agent_id, 'same-maps-agent')
+        client.post('/v1/documents/bulk', [], ingest_class='normal')
+        self.assertEqual(session.post.call_args.kwargs['headers']['X-Ingest-Class'], 'normal')
+
+    def test_existing_maps_key_without_subscription_scope_does_not_register(self):
+        session = Mock()
+        session.get.return_value = Mock(status_code=200, json=lambda: dict(
+            agent_id='same-maps-agent', allowed_platforms=['google_maps'],
+            allowed_dataset_ids=['google_maps_raw'], allowed_task_types=['live_query']))
+        client = MapsCollector('https://middle.test', 'private-key', session=session,
+                               supported_task_types=('live_query', 'keyword_search'))
+        with self.assertRaises(ProductError) as caught:
+            client.register()
+        self.assertEqual(caught.exception.code, 'middle_entitlement_denied')
+        session.post.assert_not_called()
+
     def test_dedicated_registration_and_realtime_upload(self):
         session = Mock()
         session.post.return_value = Mock(status_code=200)

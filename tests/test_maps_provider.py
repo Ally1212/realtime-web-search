@@ -3,6 +3,7 @@ import csv
 import io
 import json
 import os
+from hashlib import sha256
 from pathlib import Path
 from uuid import uuid4
 import unittest
@@ -27,6 +28,140 @@ def result():
 
 
 class MapsTests(unittest.TestCase):
+    def test_accepts_new_review_binary_only_in_review_mode(self):
+        from tempfile import TemporaryDirectory
+        from realtime import maps_provider
+
+        params = parameters(dict(query='coffee', city='Singapore'))
+        with TemporaryDirectory() as folder:
+            binary = Path(folder) / 'scraper'
+            binary.write_bytes(b'approved-review-release')
+            checksum = sha256(binary.read_bytes()).hexdigest()
+            settings = {'enabled': True, 'binary': str(binary), 'review_binary': str(binary)}
+            with patch.object(maps_provider, 'config', return_value=settings), \
+                 patch.object(maps_provider, 'EXPLICIT_ZERO_REVIEW_BINARY_SHA256', checksum), \
+                 patch.object(maps_provider.subprocess, 'Popen', side_effect=AssertionError('execution reached')) as popen:
+                with self.assertRaisesRegex(AssertionError, 'execution reached'):
+                    maps_provider.search_reviews(params)
+                with self.assertRaises(ProductError) as live_error:
+                    maps_provider.search(params)
+                self.assertEqual(live_error.exception.code, 'maps_binary_mismatch')
+                binary.write_bytes(b'unapproved-review-release')
+                with self.assertRaises(ProductError) as review_error:
+                    maps_provider.search_reviews(params)
+                self.assertEqual(review_error.exception.code, 'maps_binary_mismatch')
+                popen.assert_called_once()
+
+    def test_reviews_uses_writable_cache_view_without_mutating_preinstalled_browsers(self):
+        from tempfile import TemporaryDirectory
+        from realtime import maps_provider
+
+        params = parameters(dict(query='coffee', city='Singapore'))
+        row = dict(title='Cafe', data_id='place-one', latitude=1.29027, longitude=103.851959)
+
+        def provider(args, *, stdout, env, **kwargs):
+            view = Path(env['HOME']) / '.cache'
+            self.assertTrue((view / 'ms-playwright-go').is_symlink())
+            self.assertEqual((view / 'ms-playwright/chromium-1228').resolve(), (installed / 'ms-playwright/chromium-1228').resolve())
+            self.assertFalse((view / 'ms-playwright/.links').exists())
+            self.assertEqual(env['PLAYWRIGHT_SKIP_BROWSER_GC'], '1')
+            (view / 'ms-playwright/.links').mkdir()
+            Path(args[args.index('-results') + 1]).write_text(json.dumps([row]) + '\n')
+            stdout.write(b'{"status":"success"}\n')
+            return Mock(wait=Mock(return_value=0))
+
+        with TemporaryDirectory() as folder:
+            root = Path(folder)
+            binary = root / 'scraper'
+            binary.write_bytes(b'fixture')
+            installed = root / 'installed'
+            (installed / 'ms-playwright/chromium-1228').mkdir(parents=True)
+            (installed / 'ms-playwright/.links').mkdir()
+            (installed / 'ms-playwright-go').mkdir()
+            with patch.object(maps_provider, 'config', return_value={
+                'enabled': True, 'review_binary': str(binary), 'review_browser_cache': str(installed),
+            }), patch.object(maps_provider, 'REVIEW_BINARY_SHA256', sha256(b'fixture').hexdigest()), \
+                 patch.object(maps_provider.subprocess, 'Popen', side_effect=provider):
+                self.assertEqual(len(maps_provider.search_reviews(params)['places']), 1)
+            self.assertEqual(list((installed / 'ms-playwright/.links').iterdir()), [])
+
+    def test_review_scan_requires_seed_bound_exhaustion_and_all_place_outputs(self):
+        from tempfile import TemporaryDirectory
+        from realtime import maps_provider
+
+        params = parameters(dict(query='coffee', city='Singapore'))
+        seed = '74042aae-d6d0-4440-8b52-bc76b652794c'
+        marker = f'SEARCHFLOW_MAPS_COVERAGE_V1 {seed} feed_end 1\n'
+        row = dict(input_id=seed, title='Cafe', data_id='place-one', latitude=1.29027, longitude=103.851959)
+        cases = (
+            (marker, row, True),
+            ('', row, False),
+            (marker.replace('end 1', 'end 2'), row, False),
+            (marker, dict(row, input_id='another-seed'), False),
+            (marker, dict(row, input_id='another-seed', id=seed), False),
+            (marker + marker, row, False),
+        )
+        for proof, item, confirmed in cases:
+            def provider(args, *, stdout, **kwargs):
+                Path(args[args.index('-results') + 1]).write_text(json.dumps([item]) + '\n')
+                stdout.write(b'{"status":"success"}\n')
+                stdout.write(proof.encode())
+                return Mock(wait=Mock(return_value=0))
+
+            with self.subTest(proof=proof, item=item), TemporaryDirectory() as folder:
+                binary = Path(folder) / 'scraper'
+                binary.write_bytes(b'fixture')
+                with patch.object(maps_provider, 'config', return_value={
+                         'enabled': True, 'binary': '/unused', 'review_binary': str(binary)}), \
+                        patch.object(maps_provider, 'REVIEW_BINARY_SHA256', sha256(b'fixture').hexdigest()), \
+                        patch.object(maps_provider.subprocess, 'Popen', side_effect=provider):
+                    result = maps_provider.search_reviews(params)
+                self.assertIs(result['coverage']['coverage_complete'], confirmed)
+                self.assertEqual(result['coverage'].get('coverage_basis'), 'feed_end' if confirmed else None)
+
+    def test_duplicate_place_outputs_cannot_substitute_for_a_missing_place(self):
+        from realtime.maps_provider import _review_coverage
+
+        seed = '74042aae-d6d0-4440-8b52-bc76b652794c'
+        marker = f'SEARCHFLOW_MAPS_COVERAGE_V1 {seed} feed_end 2\n'
+        first = dict(input_id=seed, data_id='place-one')
+        second = dict(input_id=seed, data_id='place-two')
+        self.assertEqual(_review_coverage(marker, [first, second]), 'feed_end')
+        self.assertIsNone(_review_coverage(marker, [first, dict(first)]))
+
+    def test_review_scan_reuses_provider_without_fast_mode_and_does_not_accept_timeout(self):
+        import hashlib
+        import subprocess
+        from tempfile import TemporaryDirectory
+        from realtime import maps_provider
+
+        params = parameters(dict(query='coffee', city='Singapore'))
+        row = dict(title='Cafe', data_id='place-one', latitude=1.29027, longitude=103.851959)
+        for timeout in (False, True):
+            def provider(args, *, stdout, **kwargs):
+                Path(args[args.index('-results') + 1]).write_text(json.dumps([row]) + '\n')
+                stdout.write(b'{"status":"success"}\n')
+                wait = Mock(return_value=0)
+                if timeout:
+                    wait.side_effect = [subprocess.TimeoutExpired(args, 360), 0]
+                return Mock(wait=wait, pid=234)
+
+            with self.subTest(timeout=timeout), TemporaryDirectory() as folder:
+                binary = Path(folder) / 'scraper'
+                binary.write_bytes(b'fixture')
+                with patch.object(maps_provider, 'config', return_value={'enabled': True, 'binary': str(binary)}), \
+                        patch.object(maps_provider, 'BINARY_SHA256', hashlib.sha256(b'fixture').hexdigest()), \
+                        patch.object(maps_provider.subprocess, 'Popen', side_effect=provider) as start, \
+                        patch.object(maps_provider.os, 'killpg'):
+                    if timeout:
+                        with self.assertRaises(ProductError) as caught:
+                            maps_provider.search_reviews(params)
+                        self.assertEqual(caught.exception.code, 'maps_timeout')
+                    else:
+                        self.assertEqual(len(maps_provider.search_reviews(params)['places']), 1)
+                    self.assertIn('-extra-reviews', start.call_args.args[0])
+                    self.assertNotIn('-fast-mode', start.call_args.args[0])
+
     def test_browser_scan_keeps_in_radius_places_when_upstream_returns_outside_rows(self):
         self.check_browser_result(partial_timeout=False)
 

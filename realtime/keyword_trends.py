@@ -98,15 +98,24 @@ def collect_saved(discovery,store,serp,campaign_id,query,geo,time_range):
             return collect(session,query=query,region=geo,time_range=time_range,timeout=timeout)
 
     try:
+        deadline = getattr(discovery, 'live_collection_stop_at', None)
+        budget = min(discovery.timeout, 25)
+        if type(deadline) in (int, float):
+            budget = min(budget, deadline - time.time())
+            if budget <= 0:
+                raise TrendsError('search_deadline_exceeded')
         result = request_with_failover(getattr(discovery,'proxy_pool',None),
-            getattr(discovery,'proxy_profile','direct'),'trends.google.com',min(discovery.timeout,25),sample,
+            getattr(discovery,'proxy_profile','direct'),'trends.google.com',budget,sample,
             on_switch=getattr(discovery,'on_proxy_switch',None))
         status=200
-        url='https://trends.google.com/trends/explore?'+urlencode(dict(q=query,geo=geo,date=time_range))
-        response.update(keyword_trends=result,capabilities=dict(interest_over_time='supported',absolute_search_volume='not_available'),
-            trending_searches=[dict(keyword=query,data_kind='keyword_interest_over_time',numeric_trend_series=result,
-                articles=[dict(data_kind='keyword_trend_reference',title=query+' — interest over time',link=url,snippet='Relative Google search interest, 0–100; not search counts.')])])
-        classification='results'
+        response.update(keyword_trends=result,capabilities=dict(interest_over_time='supported',absolute_search_volume='not_available'))
+        if result['points'] and any(point.get('has_data') is not False for point in result['points']):
+            url='https://trends.google.com/trends/explore?'+urlencode(dict(q=query,geo=geo,date=time_range))
+            response['trending_searches'] = [dict(keyword=query,data_kind='keyword_interest_over_time',numeric_trend_series=result,
+                articles=[dict(data_kind='keyword_trend_reference',title=query+' — interest over time',link=url,snippet='Relative Google search interest, 0–100; not search counts.')])]
+            classification='results'
+        else:
+            classification='empty'
     except TrendsError as exc:
         error=exc.code;status=429 if error=='trends_rate_limited' else None
         classification='rate_limited' if status==429 else 'error'
@@ -127,7 +136,7 @@ def collect_saved(discovery,store,serp,campaign_id,query,geo,time_range):
             request_id=serp.record(campaign_id,source='google_trends',provider='google_trends_explore',query=query,page=1,
                 language=discovery.language,results=[],response=response,elapsed_seconds=time.monotonic()-started,
                 classification=classification if 'classification' in locals() else 'error',http_status=status,error_code=error)
-            if error not in ('trends_proxy_unavailable','proxy_transport_failed') and error not in SEARCH_BUDGET_ERRORS:
+            if error not in ('trends_proxy_unavailable','proxy_transport_failed','search_deadline_exceeded') and error not in SEARCH_BUDGET_ERRORS:
                 serp.cache_feed(key,request_id,3600 if error is None else 120)
         finally:store.release_query_lease(key,lease)
     return rows(response,'google_trends'),[error] if error else []

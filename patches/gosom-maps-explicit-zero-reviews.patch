@@ -1,0 +1,80 @@
+--- a/gmaps/entry.go
++++ b/gmaps/entry.go
+@@ -135,6 +135,8 @@
+ 	UserReviews         []Review     `json:"user_reviews"`
+ 	UserReviewsExtended []Review     `json:"user_reviews_extended"`
+ 	Emails              []string     `json:"emails"`
++
++	ReviewCountExplicitZero bool `json:"review_count_explicit_zero,omitempty"`
+ }
+ 
+ // entryAlias is used inside Marshal/UnmarshalJSON to avoid infinite recursion
+@@ -382,7 +384,10 @@
+ 		return entry, fmt.Errorf("invalid json")
+ 	}
+ 
+-	entry.ReviewCount = int(getNthElementAndCast[float64](darray, 4, 8))
++	if count, ok := getNthElementAndCast[any](darray, 4, 8).(float64); ok {
++		entry.ReviewCount = int(count)
++		entry.ReviewCountExplicitZero = count == 0
++	}
+ 
+ 	if onlyReviewCount {
+ 		return entry, nil
+--- /dev/null
++++ b/gmaps/keyword_zero_reviews_test.go
+@@ -0,0 +1,54 @@
++package gmaps
++
++import (
++	"encoding/json"
++	"testing"
++)
++
++func TestKeywordReviewCountSeparatesExplicitZeroFromParserDefault(t *testing.T) {
++	for _, example := range []struct {
++		name     string
++		source   any
++		explicit bool
++		count    int
++	}{
++		{"numeric zero", 0, true, 0},
++		{"absent count", nil, false, 0},
++		{"string zero", "0", false, 0},
++		{"positive count", 22, false, 22},
++		{"fraction rounded to zero", 0.5, false, 0},
++	} {
++		t.Run(example.name, func(t *testing.T) {
++			ratings := make([]any, 9)
++			ratings[8] = example.source
++			place := make([]any, 5)
++			place[4] = ratings
++			response := make([]any, 7)
++			response[6] = place
++
++			raw, err := json.Marshal(response)
++			if err != nil {
++				t.Fatal(err)
++			}
++			entry, err := EntryFromJSON(raw, true)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if entry.ReviewCount != example.count || entry.ReviewCountExplicitZero != example.explicit {
++				t.Fatalf("unexpected count evidence: %d, %t", entry.ReviewCount, entry.ReviewCountExplicitZero)
++			}
++
++			output, err := json.Marshal(entry)
++			if err != nil {
++				t.Fatal(err)
++			}
++			var fields map[string]any
++			if err := json.Unmarshal(output, &fields); err != nil {
++				t.Fatal(err)
++			}
++			if value, present := fields["review_count_explicit_zero"]; present != example.explicit || (present && value != true) {
++				t.Fatalf("unexpected explicit zero JSON: %v", value)
++			}
++		})
++	}
++}

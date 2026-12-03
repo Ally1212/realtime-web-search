@@ -16,7 +16,7 @@ from .serp_console import NEWS_LOCALES
 from .serp_fields import normalize_serp_url, public_serp_url
 
 PLATFORM = 'google_news'
-PLATFORMS = ('google_search', 'google_news', 'google_trends')
+PLATFORMS = ('google_search', 'google_news', 'google_trends', 'google_maps')
 TASK_TYPE = 'keyword_search'
 SOURCE_NAME = 'searchflow.google-news.keyword'
 VALIDATION_DATASET = 'validation_raw'
@@ -28,9 +28,16 @@ TIMESTAMP = re.compile(r'([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})
 
 
 class KeywordTaskError(ValueError):
-    def __init__(self, code, *, retry=False):
+    def __init__(self, code, *, retry=False, http_status=None):
         super().__init__(code)
         self.retry = retry
+        self.http_status = http_status
+
+
+class KeywordTaskDeferred(RuntimeError):
+    def __init__(self, retry_at):
+        super().__init__('keyword_collection_deferred')
+        self.retry_at = retry_at
 
 
 def timestamp(value):
@@ -56,6 +63,7 @@ class KeywordTask:
     scope: str
     required_capabilities: tuple[str, ...]
     platform: str = PLATFORM
+    source_options: dict | None = None
 
     @classmethod
     def parse(cls, task):
@@ -88,9 +96,28 @@ class KeywordTask:
         capabilities = task.get('required_capabilities') or []
         if not isinstance(capabilities, list) or any(value not in CAPABILITIES for value in capabilities):
             raise KeywordTaskError('unsupported_keyword_capability')
-        locale = news_locale(payload.get('region'), payload.get('language'))
-        scope = canonical_hash([task['dataset_id'], platform, task.get('schedule_id'), task.get('spec_id'), sorted(terms), locale])
-        return cls(task['id'], terms, since, until, max_items, cursor, locale, scope, tuple(capabilities), platform)
+        options = None
+        if platform == 'google_maps':
+            from .middle_maps_keyword import search_parameters
+            options, locale = search_parameters(payload, terms[0])
+            for term in terms[1:]:
+                other, _ = search_parameters(payload, term)
+                if {key: value for key, value in other.items() if key != 'query'} != {
+                        key: value for key, value in options.items() if key != 'query'}:
+                    raise KeywordTaskError('maps_keyword_location_mismatch')
+        else:
+            locale = news_locale(payload.get('region'), payload.get('language'))
+            if platform == 'google_trends':
+                supplied = (payload.get('options', {}), payload.get('source_options', {}))
+                if (any(not isinstance(value, dict) or set(value) - {'trends_mode'}
+                        or value.get('trends_mode', 'regional_hotlist') != 'regional_hotlist'
+                        for value in supplied) or payload.get('conditions')):
+                    raise KeywordTaskError('unsupported_trends_keyword_mode')
+        scope_parts = [task['dataset_id'], platform, task.get('schedule_id'), task.get('spec_id'), sorted(terms), locale]
+        if options is not None:
+            scope_parts.append({key: value for key, value in options.items() if key != 'query'})
+        scope = canonical_hash(scope_parts)
+        return cls(task['id'], terms, since, until, max_items, cursor, locale, scope, tuple(capabilities), platform, options)
 
 
 def news_locale(region, language):
@@ -110,14 +137,17 @@ def news_locale(region, language):
     raise KeywordTaskError('unsupported_keyword_locale')
 
 
-def read_news(session, term, locale):
+def read_news(session, term, locale, *, window=None):
     """Read one fresh RSS view. A capped feed cannot prove window coverage."""
-    url = SearchDiscovery._news_url(term, locale)
+    query = term if window is None else f'({term}) after:{window[0]} before:{window[1]}'
+    url = SearchDiscovery._news_url(query, locale)
     started = monotonic()
     try:
         with session.get(url, timeout=(5, 5), stream=True, allow_redirects=False) as response:
-            if response.status_code != 200:
-                raise KeywordTaskError('google_news_http_error', retry=True)
+            status = response.status_code
+            if status != 200:
+                raise KeywordTaskError('google_news_rate_limited' if status == 429 else 'google_news_http_error',
+                                       retry=status in (408, 429) or 500 <= status < 600, http_status=status)
             data = bytearray()
             for chunk in response.iter_content(65_536):
                 data.extend(chunk)
@@ -189,6 +219,11 @@ def build_message(item, task, dataset, agent_id, seen_at=None):
     if item.get('title'):
         content['title'] = item['title']
         capabilities.append('title')
+    review_text = item.get('snippet')
+    if (task.platform == 'google_maps' and content['content_type'] == 'review'
+            and isinstance(review_text, str) and review_text.strip()):
+        content.update(body_text=review_text, body_format='plain')
+        capabilities.append('body')
     metadata = {key: item[key] for key in ('snippet', 'publisher', 'publisher_link',
                 'original_link', 'google_news_link', 'link_status', 'source_fields',
                 'publication_basis', 'page', 'observed_url', 'target_url', 'resolution_status',

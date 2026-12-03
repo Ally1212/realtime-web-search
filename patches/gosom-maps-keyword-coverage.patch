@@ -1,0 +1,110 @@
+--- a/gmaps/job.go
++++ b/gmaps/job.go
+@@ -121,6 +121,42 @@
+ 
+ func (j *GmapJob) UseInResults() bool {
+ 	return false
++}
++
++func keywordCoverage(doc *goquery.Document, direct bool, status, places int) string {
++	if status != http.StatusOK || places == 0 {
++		return ""
++	}
++
++	feed := doc.Find(`div[role="feed"]`)
++	if direct && places == 1 && feed.Length() == 0 {
++		return "single_place"
++	}
++
++	links := make(map[string]struct{})
++	feed.Find(`a[href*="/maps/place/"]`).Each(func(_ int, anchor *goquery.Selection) {
++		links[anchor.AttrOr("href", "")] = struct{}{}
++	})
++	if len(links) != places {
++		return ""
++	}
++
++	terminal := false
++	feed.Find("span").EachWithBreak(func(_ int, span *goquery.Selection) bool {
++		if span.ParentsFiltered(`a, [role="article"], [hidden], [aria-hidden="true"]`).Length() != 0 {
++			return true
++		}
++		switch strings.Join(strings.Fields(span.Text()), " ") {
++		case "You've reached the end of the list.", "You’ve reached the end of the list.",
++			"你已看到列表末尾。", "您已到达列表末尾。", "你已到达列表末尾。", "你已到達清單結尾。":
++			terminal = true
++		}
++		return !terminal
++	})
++	if terminal {
++		return "feed_end"
++	}
++	return ""
+ }
+ 
+ func (j *GmapJob) ProcessOnFetchError() bool {
+@@ -195,6 +231,13 @@
+ 
+ 	if j.CompletionTracker != nil {
+ 		_ = j.CompletionTracker.SeedDiscovered(j.ID, len(next))
++	}
++
++	if j.ExtractExtraReviews {
++		direct, _ := resp.Meta["searchflow_direct_place"].(bool)
++		if basis := keywordCoverage(doc, direct, resp.StatusCode, len(next)); basis != "" {
++			fmt.Printf("SEARCHFLOW_MAPS_COVERAGE_V1 %s %s %d\n", j.ID, basis, len(next))
++		}
+ 	}
+ 
+ 	log.Info(fmt.Sprintf("%d places found", len(next)))
+@@ -242,6 +285,7 @@
+ 
+ 	if singlePlace {
+ 		resp.URL = page.URL()
++		resp.Meta = map[string]any{"searchflow_direct_place": true}
+ 
+ 		var body string
+ 
+--- /dev/null
++++ b/gmaps/keyword_coverage_test.go
+@@ -0,0 +1,40 @@
++package gmaps
++
++import (
++	"strings"
++	"testing"
++
++	"github.com/PuerkitoBio/goquery"
++)
++
++func TestKeywordCoverageUsesExplicitSearchEvidence(t *testing.T) {
++	for _, example := range []struct {
++		name   string
++		html   string
++		direct bool
++		status int
++		places int
++		want   string
++	}{
++		{"end", `<div role="feed"><a href="/maps/place/a"></a><span>You've reached the end of the list.</span></div>`, false, 200, 1, "feed_end"},
++		{"Chinese end", `<div role="feed"><a href="/maps/place/a"></a><span>你已看到列表末尾。</span></div>`, false, 200, 1, "feed_end"},
++		{"place without a persisted child", `<div role="feed"><a href="/maps/place/a"></a><a href="/maps/place/b"></a><span>You've reached the end of the list.</span></div>`, false, 200, 1, ""},
++		{"outside feed", `<span>You've reached the end of the list.</span>`, false, 200, 3, ""},
++		{"inside a result", `<div role="feed"><a href="/maps/place/a"><span>You've reached the end of the list.</span></a></div>`, false, 200, 1, ""},
++		{"zero without rows", `<div role="feed"><span>You've reached the end of the list.</span></div>`, false, 200, 0, ""},
++		{"truncated feed", `<div role="feed"><a>Place one</a></div>`, false, 200, 1, ""},
++		{"blocked", `<div role="feed"><span>You've reached the end of the list.</span></div>`, false, 429, 3, ""},
++		{"single result", `<main>Place</main>`, true, 200, 1, "single_place"},
++		{"single result without child", `<main>Place</main>`, true, 200, 0, ""},
++	} {
++		t.Run(example.name, func(t *testing.T) {
++			doc, err := goquery.NewDocumentFromReader(strings.NewReader(example.html))
++			if err != nil {
++				t.Fatal(err)
++			}
++			if got := keywordCoverage(doc, example.direct, example.status, example.places); got != example.want {
++				t.Fatalf("want %q, got %q", example.want, got)
++			}
++		})
++	}
++}

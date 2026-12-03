@@ -22,6 +22,7 @@ x-keyword-base: &keyword-base
 services:
   google-web-keyword:
     <<: *keyword-base
+    profiles: [legacy-keyword-validation]
     environment:
       PYTHONDONTWRITEBYTECODE: "1"
       PROXY_CACHE_DIR: /app/keyword-proxies
@@ -34,6 +35,7 @@ services:
       - /var/lib/searchflow-keyword-proxies:/app/keyword-proxies:ro
   google-news-keyword:
     <<: *keyword-base
+    profiles: [legacy-keyword-validation]
     env_file: ./private/news.env
     volumes:
       - ./realtime:/app/realtime:ro
@@ -41,11 +43,36 @@ services:
       - ./private/news:/app/keyword-private:ro
   google-trends-keyword:
     <<: *keyword-base
+    profiles: [legacy-keyword-validation]
     env_file: ./private/trends.env
     volumes:
       - ./realtime:/app/realtime:ro
       - ./state/trends:/app/keyword-state
       - ./private/trends:/app/keyword-private:ro
+  google-maps-keyword-validation:
+    <<: *keyword-base
+    profiles: [maps-validation]
+    command: [--once]
+    restart: "no"
+    mem_limit: 1g
+    cpus: 1
+    pids_limit: 128
+    tmpfs: ["/tmp:rw,exec,size=256m"]
+    environment:
+      PYTHONDONTWRITEBYTECODE: "1"
+      MARSYOO_KEYWORD_MODE: validation
+      MARSYOO_KEYWORD_PLATFORM: google_maps
+      MARSYOO_KEYWORD_DATASET: validation_raw
+      MARSYOO_KEYWORD_COLLECTOR_KEY_FILE: /app/keyword-private/collector-key
+      SEARCHFLOW_MAPS_CONFIG: /app/maps-review-config.json
+    volumes:
+      - ${MARSYOO_KEYWORD_MAPS_CODE:-./realtime}:/app/realtime:ro
+      - ./state/maps:/app/keyword-state
+      - ./private/maps:/app/keyword-private:ro
+      - ${MARSYOO_KEYWORD_MAPS_BIN:-./maps-review-bin}:/opt/maps-review:ro
+      - ${MARSYOO_KEYWORD_MAPS_CACHE:-./maps-review-browser-cache}:/qa-cache:ro
+      - ${MARSYOO_KEYWORD_MAPS_BROWSERS:-./maps-installed-browsers}:/qa-cache/ms-playwright:ro
+      - ${MARSYOO_KEYWORD_MAPS_CONFIG:-./maps-review-config.json}:/app/maps-review-config.json:ro
 
 networks:
   collector:

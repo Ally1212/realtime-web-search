@@ -5,6 +5,7 @@ import logging
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import datetime, timezone
+from dataclasses import replace
 from functools import partial
 from .product import ProductStore
 from .google_local_jobs import LocalJobStore, SCHEMA
@@ -46,14 +47,15 @@ class ParallelMapsRunner:
                 middle_state->>'retry_not_before' AS retry_at
                 FROM sf_google_local_jobs WHERE status='running' ORDER BY created_at,id""").fetchall()
             queued = db.execute("SELECT EXISTS(SELECT 1 FROM sf_google_local_jobs WHERE status='queued') AS pending").fetchone()['pending']
-            direct = db.execute("""SELECT task_id,state->>'retry_at' AS retry_at FROM sf_middle_direct_tasks
+            direct = db.execute("""SELECT task_id,state->>'retry_at' AS retry_at,
+                state #>> '{task,task_type}' = 'keyword_search' AS keyword FROM sf_middle_direct_tasks
                 WHERE source_platform='google_maps' AND status='running' ORDER BY updated_at,task_id""").fetchall()
 
         now = datetime.now(timezone.utc)
         for row in direct:
             if len(self.jobs) + len(self.direct_jobs) >= self.lanes:
                 break
-            if row['task_id'] not in self.direct_jobs and self.ready(row, now):
+            if row['task_id'] not in self.direct_jobs and (row.get('keyword') or self.ready(row, now)):
                 self.direct_jobs[row['task_id']] = self.executor.submit(
                     self.direct.poll, allow_claim=False, task_id=row['task_id'])
         for row in active:
@@ -78,11 +80,17 @@ class ParallelMapsRunner:
                 self.jobs[row['id']] = self.executor.submit(self.step, row['id'], prepare_only=True)
         elif not active and not queued and len(direct) < self.lanes:
             tasks = self.phases.collector.post('/v1/collection/tasks/claim', dict(
-                agent_id=self.phases.collector.agent_id, supported_task_types=['live_query'],
-                supported_platforms=['google_maps'], declared_capabilities=CAPABILITIES,
+                agent_id=self.phases.collector.agent_id,
+                supported_task_types=list(self.phases.collector.supported_task_types),
+                supported_platforms=['google_maps'], supported_dataset_ids=['google_maps_raw'],
+                declared_capabilities=CAPABILITIES,
                 limit=min(self.lanes - len(direct), 10))).get('tasks') or []
             for task in tasks:
                 self.direct.accept(task)
+        if (active and not queued and len(active) + len(direct) < self.lanes
+                and 'keyword_search' in self.phases.collector.supported_task_types
+                and not any(row['keyword'] for row in direct)):
+            self.direct.claim(['keyword_search'])
 
     def step(self, job_id, *, prepare_only=False):
         with self.base.connect() as db:
@@ -114,9 +122,11 @@ def main():
         raise RuntimeError('Maps middle endpoint is required; local fallback is disabled')
     consumer = Path(settings.get('consumer_key_file', '/app/state/private/maps-middle-consumer-key')).read_text().strip()
     collector = Path(settings.get('collector_key_file', '/app/state/private/maps-middle-collector-key')).read_text().strip()
+    task_types = ('live_query', 'keyword_search') if settings.get('keyword_monitoring_enabled') is True else ('live_query',)
     phases = MapsPhases(middle=MapsMiddlePlatformClient(base_url, consumer),
                         collector=MapsCollector(base_url, collector, max_concurrency=lanes,
-                                                load=partial(active_maps_load, store.base) if lanes > 1 else None),
+                                                load=partial(active_maps_load, store.base) if lanes > 1 else None,
+                                                supported_task_types=task_types),
                         save=LocalJobStore(store.base).save_middle_state, search=search, manage_agent=lanes == 1)
     with store.base.connect() as db:db.execute(SCHEMA)
     with store.base.connect() as leader, ExitStack() as resources:
@@ -124,8 +134,11 @@ def main():
             raise RuntimeError('Maps worker already running')
         leader.commit()
         from .middle_direct import DirectTasks
+        from .config import Config
+        direct_config = replace(Config(), whale_source_platform='google_maps', whale_dataset_id='google_maps_raw',
+                                whale_supported_task_types=task_types)
         direct = DirectTasks(store.base, phases.collector, source='google_maps', search=search,
-                             deadline_lookup=phases.middle.collection_deadline)
+                             deadline_lookup=phases.middle.collection_deadline, config=direct_config)
         phases.direct = direct
         phases.collector.register()
         runner = None

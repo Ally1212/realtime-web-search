@@ -208,7 +208,14 @@ def collect(discovery, store, serp, campaign_id: str, source: str, query: str,
                         search_parameters=dict(engine=source,q=query if source=='google_news' else None,locale=locale))
         url = discovery._news_url(query,locale) if source=='google_news' else 'https://trends.google.com/trending/rss?geo='+locale
         try:
-            http = discovery._external_get(url,timeout=min(discovery.timeout,30),stream=True,
+            deadline = getattr(discovery, 'live_collection_stop_at', None)
+            budget = min(discovery.timeout, 30)
+            if type(deadline) in (int, float):
+                budget = min(budget, deadline - time.time())
+                if budget <= 0:
+                    from .product import ProductError
+                    raise ProductError('search_deadline_exceeded', 'search_deadline_exceeded', 503)
+            http = discovery._external_get(url,timeout=budget,stream=True,
                                            allow_redirects=False, proxy_failover=True)
             try:
                 status = http.status_code
@@ -245,7 +252,7 @@ def collect(discovery, store, serp, campaign_id: str, source: str, query: str,
         except Exception as exc:
             classification = 'rate_limited' if status==429 else 'http_error' if status and status!=200 else 'parse_error' if status==200 else 'transport_error'
             error_code = type(exc).__name__
-            if getattr(exc, 'code', None) in SEARCH_BUDGET_ERRORS:
+            if getattr(exc, 'code', None) in SEARCH_BUDGET_ERRORS | {'search_deadline_exceeded'}:
                 error_code = exc.code
                 classification = 'error'
             elif isinstance(exc, ProxyPoolUnavailable):
@@ -278,7 +285,7 @@ def collect(discovery, store, serp, campaign_id: str, source: str, query: str,
                     recorder.saved(request_id=private_observation['request_id'],saved_request_id=str(request_id))
                 except Exception:
                     raise FeedCaptureError('private feed saved marker failed') from None
-        if error_code not in ('proxy_pool_unavailable', 'proxy_transport_failed') and error_code not in SEARCH_BUDGET_ERRORS:
+        if error_code not in ('proxy_pool_unavailable', 'proxy_transport_failed', 'search_deadline_exceeded') and error_code not in SEARCH_BUDGET_ERRORS:
             serp.cache_feed(key,request_id,ttl if error_code is None else 120)
         return rows(response,source), [] if error_code is None else [source+': '+error_code]
     finally:
@@ -307,6 +314,9 @@ def collect_sources(discovery,store,serp,campaign_id,queries,sources,config):
             from .keyword_trends import collect_saved
             for geo in dict.fromkeys(geos):
                 for query in queries:
+                    check = getattr(discovery, 'should_continue', None)
+                    if check and not check():
+                        return list(found.values()), errors
                     extra,failures=collect_saved(discovery,store,serp,campaign_id,query,geo,opts.get('trends_time_range','today 3-m'))
                     errors.extend(failures)
                     for row in extra:found.setdefault(row.url,row)

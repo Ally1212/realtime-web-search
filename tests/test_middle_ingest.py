@@ -90,6 +90,70 @@ class MessageTests(unittest.TestCase):
                 task_spec(dict(dataset_id=c.whale_dataset_id, source_platform=c.whale_source_platform,
                                task_type=kind, payload={'keyword': 'one'}), c)
 
+    def test_existing_collector_can_explicitly_advertise_keyword_monitoring(self):
+        config = Config(whale_collector_api_key='fixture',
+                        whale_supported_task_types=('live_query', 'keyword_search'))
+        session = Mock()
+        session.post.return_value = Mock(status_code=200, json=lambda: {'agent_id': 'existing-agent'})
+        collector = WhaleLinkClient(config, session=session)
+        collector.register()
+        registration = session.post.call_args.kwargs['json']
+        self.assertEqual(registration['supported_task_types'], ['live_query', 'keyword_search'])
+        self.assertEqual(collector.agent_id, 'existing-agent')
+
+    def test_one_registration_unions_capabilities_for_the_configured_sources(self):
+        config = Config(whale_collector_api_key='fixture', whale_agent_id='existing-agent',
+                        whale_source_platform='google_search', whale_dataset_id='social_media_raw',
+                        whale_supported_task_types=('live_query', 'keyword_search'))
+        session = Mock()
+        scope = dict(agent_id='existing-agent', purpose='production', allowed_dataset_ids=['social_media_raw'],
+                     allowed_platforms=['google_search', 'google_news', 'google_trends'],
+                     allowed_task_types=['live_query', 'keyword_search'])
+        session.get.return_value = Mock(status_code=200, json=lambda: scope)
+        session.post.return_value = Mock(status_code=200, json=lambda: {'agent_id': 'existing-agent'})
+        collector = WhaleLinkClient(config, session=session, source='google_web', search_snapshots=True,
+                                    additional_sources=('google_news', 'google_trends'))
+        collector.register()
+        session.post.assert_called_once()
+        registration = session.post.call_args.kwargs['json']
+        self.assertEqual(registration['supported_platforms'], ['google_search', 'google_news', 'google_trends'])
+        self.assertEqual(registration['supported_task_types'], ['live_query', 'keyword_search'])
+        self.assertIn('body', registration['declared_capabilities'])
+        self.assertIn('condition:other', registration['declared_capabilities'])
+        self.assertEqual(collector.agent_id, 'existing-agent')
+        session.post.reset_mock()
+        scope['allowed_platforms'].remove('google_news')
+        with self.assertRaisesRegex(ValueError, 'lack the explicit multi-source scope'):
+            collector.register()
+        session.post.assert_not_called()
+
+    def test_maps_scope_requires_the_routed_dataset_before_registration(self):
+        session = Mock()
+        for dataset, maps_dataset, live in (
+                ('social_media_raw', 'google_maps_raw', True), ('validation_raw', 'validation_raw', False)):
+            with self.subTest(dataset=dataset):
+                session.reset_mock()
+                task_types = ('live_query', 'keyword_search') if live else ('keyword_search',)
+                config = Config(whale_collector_api_key='fixture', whale_agent_id='existing-agent',
+                                whale_source_platform='google_search', whale_dataset_id=dataset,
+                                whale_supported_task_types=task_types)
+                scope = dict(agent_id='existing-agent', purpose='production' if live else 'validation',
+                             allowed_dataset_ids=sorted({dataset, maps_dataset}), allowed_platforms=['google_search', 'google_maps'],
+                             allowed_task_types=list(task_types))
+                session.get.return_value = Mock(status_code=200, json=lambda: scope)
+                session.post.return_value = Mock(status_code=200, json=lambda: {'agent_id': 'existing-agent'})
+                collector = WhaleLinkClient(config, session=session, source='google_web', additional_sources=('google_maps',))
+                collector.register()
+                registration = session.post.call_args.kwargs['json']
+                self.assertEqual(registration['supported_platforms'], ['google_search', 'google_maps'])
+                self.assertIn('condition:location', registration['declared_capabilities'])
+                self.assertEqual(collector.agent_id, 'existing-agent')
+                session.post.reset_mock()
+                scope['allowed_dataset_ids'].remove(maps_dataset)
+                with self.assertRaisesRegex(ValueError, 'lack the explicit multi-source scope'):
+                    collector.register()
+                session.post.assert_not_called()
+
     def test_live_task_scope_is_verified_even_without_query_dataset_echo(self):
         config = Config(whale_supported_task_types=('live_query',))
         task = dict(task_type='live_query', dataset_id=config.whale_dataset_id,

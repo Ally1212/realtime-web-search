@@ -184,6 +184,7 @@ def test_web_direct_claim_does_not_advertise_image_capabilities():
     runner = DirectTasks.__new__(DirectTasks)
     runner.base, runner.collector = MagicMock(), Mock()
     runner.platform, runner.source = 'google_search', 'google_web'
+    runner.config = None
     runner.ready_task = Mock(return_value=None)
     runner.base.connect.return_value.__enter__.return_value.execute.return_value.fetchone.return_value = None
     runner.collector.post.return_value = {'tasks': []}

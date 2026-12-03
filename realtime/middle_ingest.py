@@ -2,6 +2,7 @@
 from __future__ import annotations
 import hashlib
 import json
+import logging
 import math
 import random
 from datetime import datetime, timezone
@@ -12,7 +13,8 @@ from uuid import UUID
 import requests
 from .serp_fields import normalize_serp_url, public_serp_url, result_items
 from .serp_console import options, NEWS_LOCALES
-TASK_TYPES = ('live_query',)
+TASK_TYPES = ('live_query', 'keyword_search')
+LOG = logging.getLogger(__name__)
 LINK_EVENT_IDENTITY_VERSION = 'serp-link-observation-2'
 
 def retry_delay(attempts, retry_after=None, *, minimum=0, now=None):
@@ -113,6 +115,9 @@ def canonical_hash(value):
 
 
 def collector_capabilities(platform):
+    if platform == 'google_maps':
+        from .middle_maps_contract import CAPABILITIES
+        return list(CAPABILITIES)
     from .image_collection_config import image_collection_enabled
     images = platform == 'google_images' or platform == 'google_web' and image_collection_enabled()
     return ['identity', 'title', 'assets', 'condition:other'] if images else ['identity', 'title', 'condition:other'] if platform == 'google_trends' else ['identity', 'title']
@@ -254,9 +259,12 @@ def collector_endpoint(config):
 class WhaleLinkClient:
     max_concurrency = 1
 
-    def __init__(self,config,session=None, *, source=None, search_snapshots=False):
+    def __init__(self,config,session=None, *, source=None, search_snapshots=False, additional_sources=()):
         self.source=source or config.whale_source_platform
         self.search_snapshots = search_snapshots
+        self.additional_sources = tuple(dict.fromkeys(additional_sources))
+        if set(self.additional_sources) - {'google_news', 'google_trends', 'google_maps'}:
+            raise ValueError('Unsupported additional collector source')
         self.config=config;self.session=session or requests.Session();self.agent_id=config.whale_agent_id
         self.base_url=collector_endpoint(config)
         if not config.whale_collector_api_key: raise ValueError('未配置 Whale Collector Key')
@@ -278,14 +286,38 @@ class WhaleLinkClient:
             require_image_collection()
         types=[t for t in self.config.whale_supported_task_types if t in TASK_TYPES]
         capabilities = collector_capabilities(self.source)
+        platforms = list(dict.fromkeys((self.config.whale_source_platform, *self.additional_sources)))
+        for source in self.additional_sources:
+            capabilities = list(dict.fromkeys((*capabilities, *collector_capabilities(source))))
         if self.search_snapshots and self.source == 'google_web' and 'body' not in capabilities:
             capabilities.append('body')
+        if self.additional_sources:
+            response = self.session.get(self.base_url + '/v1/collectors/me',
+                headers={'Authorization': 'Bearer ' + self.config.whale_collector_api_key},
+                timeout=20, allow_redirects=False)
+            if response.status_code != 200:
+                raise RuntimeError('Collector scope check failed with HTTP ' + str(response.status_code))
+            scope = response.json()
+            purpose = 'validation' if self.config.whale_dataset_id == 'validation_raw' else 'production'
+            datasets = {self.config.whale_dataset_id}
+            if 'google_maps' in self.additional_sources and purpose == 'production':
+                datasets.add('google_maps_raw')
+            if (scope.get('agent_id') != self.agent_id or scope.get('purpose') != purpose
+                    or not set(platforms).issubset(scope.get('allowed_platforms') or [])
+                    or not set(types).issubset(scope.get('allowed_task_types') or [])
+                    or not datasets.issubset(scope.get('allowed_dataset_ids') or [])):
+                raise ValueError('Existing collector credentials lack the explicit multi-source scope')
         r=self.post('/v1/collectors/register',dict(name='Google SERP Link Collector',agent_type=self.config.whale_source_platform,
-           runtime='python',version='serp-1',supported_platforms=[self.config.whale_source_platform],supported_task_types=types,
+           runtime='python',version='serp-1',supported_platforms=platforms,supported_task_types=types,
            declared_capabilities=capabilities,max_concurrency=self.max_concurrency,current_load=0,
            metadata={'mode':'middle_live_links','source_platform':self.config.whale_source_platform,
                      'body':'body' in capabilities}))
-        self.agent_id=str(r.get('agent_id') or (r.get('data') or {}).get('agent_id') or (r.get('agent') or {}).get('id') or self.agent_id)
+        agent_id = r.get('agent_id') or (r.get('data') or {}).get('agent_id') or (r.get('agent') or {}).get('id')
+        if self.additional_sources and agent_id != self.agent_id:
+            raise ValueError('Multi-source registration did not return the configured collector identity')
+        self.agent_id=str(agent_id or self.agent_id)
+        LOG.info('collector registered agent=%s platform=%s task_types=%s',
+                 self.agent_id, ','.join(platforms), ','.join(types))
     def heartbeat(self,load):return self.post('/v1/collectors/heartbeat',dict(agent_id=self.agent_id,current_load=load))
     def fail(self,task_id,message,retry=True):
         return self.post('/v1/collection/tasks/'+task_id+'/fail',dict(agent_id=self.agent_id,message=message,cursor='',retry=retry))
