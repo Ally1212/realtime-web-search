@@ -503,6 +503,39 @@ class TrendsSelectedLinksTests(unittest.TestCase):
 
 
 class ObservationPartTests(unittest.TestCase):
+    def test_pinned_direct_web_page_records_merge_only_the_delivered_link(self):
+        pages = []
+        for page, names in ((1, ('one', 'two')), (2, ('three',))):
+            pages.append(dict(source='google_web', delivery_scope='selected_link_observations',
+                page=page, completed_at='2026-12-03T12:00:00Z', occurrences=[
+                    dict(occurrence_id=name, request_id=f'request_{page}',
+                         url=dict(original_url=f'https://example.org/{name}')) for name in names]))
+        sources = ('one', 'two', 'three')
+        records = (pages[0], pages[0], pages[1])
+        messages, receipts = [], []
+        reader = Mock()
+        pairs = []
+        for name, record in zip(sources, records, strict=True):
+            external_id = f'external_{name}'
+            payload = dict(schema_version='searchflow-live-links-1', middle_query_id='lq',
+                           collection_task_id='task', record=record)
+            messages.append(dict(content=dict(external_content_id=external_id,
+                source_url=f'https://example.org/{name}', platform_payload=payload)))
+            receipts.append(dict(status='accepted', document_id=f'doc_{name}', version_id=f'ver_{name}'))
+            pairs.append((dict(external_content_id=external_id), dict(platform_payload=payload)))
+        reader._read_pair.side_effect = pairs
+        reader._proof.side_effect = [{}, {}, {}]
+        state = dict(middle_query_id='lq', platform_task_ids=['task'], messages=messages, receipts=receipts)
+        result = verified_record(reader, state, 'social_media_raw')
+        self.assertEqual([item['occurrence_id'] for item in result['occurrences']], list(sources))
+        self.assertEqual(len(result['middle_versions']), 3)
+        self.assertEqual(result['platform_metrics']['result_count'], 3)
+        messages[1]['content']['source_url'] = 'https://example.org/not-on-this-page'
+        reader._read_pair.side_effect = pairs
+        reader._proof.side_effect = [{}, {}, {}]
+        with self.assertRaisesRegex(ValueError, 'does not contain its delivered link'):
+            verified_record(reader, state, 'social_media_raw')
+
     def test_per_link_parts_merge_back_without_duplicating_the_query_record(self):
         from realtime.middle_live_runtime import observation_part, verified_record
         occurrences = [dict(occurrence_id=f'occ_{i}', url=dict(original_url=f'https://e.org/{i}'),

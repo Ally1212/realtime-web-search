@@ -310,6 +310,27 @@ class DirectStateTests(unittest.TestCase):
                 self.assertNotIn('retry_at', state)
                 runtime.collect.assert_not_called()
 
+    def test_deferred_feed_renews_lease_without_retrying_upstream_early(self):
+        runtime = self.runner()
+        runtime.source = runtime.platform = 'google_trends'
+        state = dict(task=dict(id='ctask_wait', task_type='live_query', payload={}),
+                     stage='waiting_for_collection', retry_at='2026-12-03T12:02:00+00:00')
+        runtime.base = MagicMock()
+        runtime.ready_task = Mock(return_value={'state': state})
+        started = datetime(2026, 12, 3, 12, tzinfo=timezone.utc)
+        with patch('realtime.middle_direct.datetime', wraps=datetime) as clock:
+            clock.now.return_value = started
+            self.assertFalse(runtime.poll(allow_claim=False))
+            clock.now.return_value = started + timedelta(seconds=5)
+            self.assertFalse(runtime.poll(allow_claim=False))
+            clock.now.return_value = started + timedelta(seconds=15)
+            self.assertFalse(runtime.poll(allow_claim=False))
+
+        path = '/v1/collection/tasks/ctask_wait/heartbeat'
+        self.assertEqual([call.args[0] for call in runtime.collector.post.call_args_list], [path, path])
+        self.assertEqual(state['retry_at'], '2026-12-03T12:02:00+00:00')
+        runtime.collect.assert_not_called()
+
     def test_cancel_prevents_collection_and_upload(self):
         r=self.runner();state=self.state();state.pop('messages')
         r.collector.post.return_value={'control_signal':'cancel'}
@@ -361,6 +382,23 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
                         payload=dict(keyword='energy', resource_kind='keyword', max_items=3,
                                      since='2026-11-30T05:35:00Z', until='2026-11-30T05:38:00Z'))
         return runtime, incoming
+
+    def test_feed_lease_check_is_due_independently_of_the_next_source_attempt(self):
+        runtime, incoming = self.keyword_runtime()
+        incoming['task_type'] = 'live_query'
+        future = (datetime.now(timezone.utc) + timedelta(minutes=2)).isoformat()
+        state = dict(task=incoming, stage='waiting_for_collection', retry_at=future)
+        runtime.save(state)
+        self.assertTrue(runtime.has_ready())
+        runtime.poll(allow_claim=False)
+        self.assertFalse(runtime.has_ready())
+        self.collector.post.assert_called_once_with(
+            '/v1/collection/tasks/ctask_keyword/heartbeat', {'agent_id': 'agent'})
+        with self.base.connect() as db:
+            stored = db.execute('SELECT state FROM sf_middle_direct_tasks WHERE task_id=%s',
+                                (incoming['id'],)).fetchone()['state']
+        self.assertEqual(stored['retry_at'], future)
+        self.assertIn('feed_lease_renew_at', stored)
 
     def test_one_live_runner_routes_news_and_trends_through_the_original_dispatch(self):
         config = replace(self.runtime.config, whale_collector_api_key='fixture',

@@ -146,20 +146,26 @@ def verified_record(reader, state, dataset, source_platform='google_search', *, 
     elif records and all('image_slice' not in item and digest(item['record']) == digest(records[0]['record'])
                          for item in records):
         record = copy.deepcopy(records[0]['record'])
-    elif records and all('image_slice' not in item and len(item['record'].get('occurrences') or []) == 1
-                         for item in records):
-        # Per-link documents each carry one occurrence; merge them back in the
-        # original page/link order without trusting metadata alone.
-        record = {k: copy.deepcopy(v) for k, v in records[0]['record'].items()
+    elif records and all('image_slice' not in item for item in records):
+        parts = [item['record'] for item in records]
+        if any(len(part.get('occurrences') or []) != 1 for part in parts):
+            if source_platform != 'google_search' or any(
+                    part.get('source') != 'google_web'
+                    or part.get('delivery_scope') != 'selected_link_observations' for part in parts):
+                raise ValueError('Pinned observation differs across links')
+            parts = [observation_part(part, message['content'].get('source_url'), keep_adaptation=True)
+                     for part, message in zip(parts, state['messages'], strict=True)]
+            if any(part is None for part in parts):
+                raise ValueError('Pinned Web page does not contain its delivered link')
+        record = {k: copy.deepcopy(v) for k, v in parts[0].items()
                   if k not in ('occurrences', 'platform_metrics')}
-        occurrences = [item['record']['occurrences'][0] for item in records]
+        occurrences = [part['occurrences'][0] for part in parts]
         ids = [o.get('occurrence_id') for o in occurrences]
         if any(not isinstance(value, str) or not value for value in ids) or len(set(ids)) != len(ids):
             raise ValueError('Pinned occurrence identity differs')
         record['occurrences'] = occurrences
         record['platform_metrics'] = dict(result_count=len(occurrences))
-        adaptation = next((item['record']['field_adaptation'] for item in records
-                           if item['record'].get('field_adaptation')), None)
+        adaptation = next((part['field_adaptation'] for part in parts if part.get('field_adaptation')), None)
         if adaptation is None:
             record.pop('field_adaptation', None)
         else:

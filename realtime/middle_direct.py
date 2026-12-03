@@ -31,6 +31,7 @@ from .middle_ingest import task_spec, link_message, receipt_query, processing_re
 
 
 LOG = logging.getLogger(__name__)
+FEED_TASK_LEASE_RENEW_SECONDS = 15
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS sf_middle_direct_tasks (
  task_id text PRIMARY KEY, source_platform text NOT NULL, state jsonb NOT NULL,
@@ -549,10 +550,13 @@ class DirectTasks:
             AND status='running'
             AND (coalesce((state->>'retry_at')::timestamptz, now()) <= now()
                  OR state #>> '{task,task_type}' = 'keyword_search'
+                 OR (%s AND state->>'stage' = 'waiting_for_collection'
+                     AND coalesce((state->>'feed_lease_renew_at')::timestamptz, now()) <= now())
                  OR (%s AND state #> '{task,payload,conditions}' = %s))
             ORDER BY (%s AND state #> '{task,payload,conditions}' = %s) DESC NULLS LAST,
                      (coalesce((state->>'retry_at')::timestamptz, now()) > now()),
-                     updated_at, task_id LIMIT 1""", (self.platform, retired_images, Jsonb(image_conditions()),
+                     updated_at, task_id LIMIT 1""", (self.platform, self.platform in ('google_news', 'google_trends'),
+                                                     retired_images, Jsonb(image_conditions()),
                                                      retired_images, Jsonb(image_conditions()))).fetchone()
 
     def has_ready(self):
@@ -616,11 +620,23 @@ class DirectTasks:
         from .image_collection_config import image_collection_enabled
         retired_image = not image_collection_enabled() and state['task'].get('payload', {}).get('conditions') == image_conditions()
         keyword = state['task'].get('task_type') == 'keyword_search'
-        if not keyword and not retired_image and state.get('retry_at') and datetime.fromisoformat(state['retry_at']) > datetime.now(timezone.utc):
-            return False
-        if not keyword:
+        now = datetime.now(timezone.utc)
+        waiting = state.get('retry_at') and datetime.fromisoformat(state['retry_at']) > now
+        renew_feed = (waiting and not keyword and self.platform in ('google_news', 'google_trends')
+                      and state.get('stage') == 'waiting_for_collection')
+        if not keyword and not retired_image and waiting:
+            renew_at = state.get('feed_lease_renew_at')
+            if not renew_feed or renew_at and datetime.fromisoformat(renew_at) > now:
+                return False
+        if not keyword and not renew_feed:
             state.pop('retry_at', None)
+            state.pop('feed_lease_renew_at', None)
         try:
+            if renew_feed:
+                state['feed_lease_renew_at'] = (now + timedelta(seconds=FEED_TASK_LEASE_RENEW_SECONDS)).isoformat()
+                self.pulse(state)
+                self.save(state)
+                return False
             if report_load:
                 self.collector.heartbeat(1)
             advanced = self.advance(state)
@@ -682,8 +698,9 @@ class DirectTasks:
                 state['stage'] = 'lease_lost'
                 self.save(state,'lease_lost')
             else:
-                delay = retry_delay(2, getattr(exc, 'retry_after', None), minimum=5)
-                state['retry_at'] = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
+                if not renew_feed:
+                    delay = retry_delay(2, getattr(exc, 'retry_after', None), minimum=5)
+                    state['retry_at'] = (datetime.now(timezone.utc) + timedelta(seconds=delay)).isoformat()
                 self.save(state)
                 LOG.warning('direct task retry platform=%s task=%s error=%s code=%s',self.platform,state['task']['id'],type(exc).__name__,code or status or '')
         return True
