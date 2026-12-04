@@ -28,6 +28,14 @@ ADMITTED_STATUSES = ('queued', 'retrying', 'accepted', 'duplicate')
 FINAL_STATUSES = ('accepted', 'duplicate')
 SUBMISSION_STATUSES = ('queued', *FINAL_STATUSES, 'rejected')
 AMBIGUOUS_SUBMISSION_DELAY = 30
+LINK_DISCOVERY_SCHEMA = """CREATE TABLE IF NOT EXISTS sf_web_discovery_deliveries (
+    scope text NOT NULL, identity text NOT NULL, task_id text NOT NULL,
+    PRIMARY KEY (scope, identity)
+)"""
+
+
+def web_link_discovery_enabled():
+    return os.environ.get('SEARCHFLOW_WEB_LINK_DISCOVERY_ENABLED') == '1'
 
 
 @dataclass(frozen=True)
@@ -126,6 +134,8 @@ class Journal:
         )""")
         db.execute("""CREATE UNIQUE INDEX IF NOT EXISTS keyword_one_lease
             ON keyword_tasks(status) WHERE status = 'active'""")
+        if web_link_discovery_enabled():
+            db.execute(LINK_DISCOVERY_SCHEMA)
 
     def active(self):
         row = self.db.execute("SELECT state FROM keyword_tasks WHERE status = 'active'").fetchone()
@@ -155,10 +165,24 @@ class Journal:
         if 'pending_items' not in prior:
             raise KeywordTaskError('keyword_cursor_snapshot_missing', retry=True)
         pending = prior['pending_items']
-        if any(not timestamp(task.since) <= timestamp(item['date']) < timestamp(task.until)
-               for item in pending):
+        if not task.link_discovery and any(not timestamp(task.since) <= timestamp(item['date']) < timestamp(task.until)
+                                            for item in pending):
             raise KeywordTaskError('keyword_cursor_window_excludes_pending')
         return set(prior['consumed']), pending
+
+    def delivered_links(self, task, identities):
+        if not identities:
+            return set()
+        placeholders = ','.join('?' for _ in identities)
+        return {row[0] for row in self.db.execute(
+            f'''SELECT identity FROM sf_web_discovery_deliveries
+                WHERE scope=? AND task_id<>? AND identity IN ({placeholders})''',
+            (task.scope, task.task_id, *identities))}
+
+    def record_links(self, task, identities):
+        with self.db:
+            self.db.executemany('INSERT INTO sf_web_discovery_deliveries VALUES (?, ?, ?) ON CONFLICT DO NOTHING',
+                                [(task.scope, identity, task.task_id) for identity in identities])
 
     def succeeded(self, task_id):
         return self.db.execute("SELECT 1 FROM keyword_tasks WHERE id = ? AND status = 'succeeded'",
@@ -214,6 +238,23 @@ class DirectJournal(Journal):
             return db.execute("SELECT 1 FROM sf_middle_direct_tasks WHERE task_id=%s AND status='succeeded'",
                               (task_id,)).fetchone() is not None
 
+    def delivered_links(self, task, identities):
+        if not identities:
+            return set()
+        with self.direct.base.connect() as db:
+            return {row['identity'] for row in db.execute(
+                '''SELECT identity FROM sf_web_discovery_deliveries
+                   WHERE scope=%s AND task_id<>%s AND identity=ANY(%s)''',
+                (task.scope, task.task_id, list(identities)))}
+
+    def record_links(self, task, identities):
+        if identities:
+            with self.direct.base.connect() as db:
+                db.execute('''INSERT INTO sf_web_discovery_deliveries(scope,identity,task_id)
+                              SELECT %s, identity, %s FROM unnest(%s::text[]) AS links(identity)
+                              ORDER BY identity ON CONFLICT DO NOTHING''',
+                           (task.scope, task.task_id, list(identities)))
+
 
 class Runner:
     def __init__(self, client, journal, fetch, *, persistence_timeout=None, wait=sleep, defer_waits=False):
@@ -223,6 +264,7 @@ class Runner:
         self.persistence_timeout = persistence_timeout
         self.wait = wait
         self.defer_waits = defer_waits
+        self.web_discovery_enabled = web_link_discovery_enabled()
 
     def scope(self, task):
         if (not isinstance(task, dict) or not isinstance(task.get('id'), str)
@@ -246,6 +288,8 @@ class Runner:
             raise ValueError('keyword task journal belongs to another collector')
         if (state.get('failure') or {}).get('retry') is True:
             state.pop('failure')
+        state.pop('web_scan_skips', None)
+        state.pop('web_scan_deadline', None)
         if (state.get('web_window_error') or state.get('window_error')) and 'rows' in state and 'checkpoint' not in state:
             state['web_replan'] = True
         self.journal.save(state)
@@ -253,14 +297,27 @@ class Runner:
 
     def plan(self, state, pulse):
         task = KeywordTask.parse(state['task'])
+        if task.link_discovery and not self.web_discovery_enabled:
+            raise KeywordTaskError('web_link_discovery_disabled')
         consumed, pending = self.journal.continuation(task)
-        items = (self.fetch.scan(task, pulse, consumed, state, self.journal.save)
-                 if hasattr(self.fetch, 'scan') else scan(task, self.fetch, pulse, consumed))
+        if task.link_discovery and pending:
+            prior_id = task.cursor.removeprefix(CURSOR_PREFIX)
+            prior = self.journal.get(prior_id)
+            state['discovery_snapshot_task_id'] = prior.get('discovery_snapshot_task_id', prior_id)
+            state['discovery_reused_snapshot'] = True
+            state['web_window_coverage'] = dict(prior['web_window_coverage'])
+            items = []
+        else:
+            items = (self.fetch.scan(task, pulse, consumed, state, self.journal.save)
+                     if hasattr(self.fetch, 'scan') else scan(task, self.fetch, pulse, consumed))
         candidates = {item['identity']: item for item in pending}
         for item in items:
             candidates.setdefault(item['identity'], item)
-        items = sorted(candidates.values(), key=lambda item: (timestamp(item['date']), item['identity']))
         prior_rows = {row['identity']: row for row in state.get('rows', [])} if state.get('web_replan') else {}
+        if task.link_discovery:
+            for identity in self.journal.delivered_links(task, candidates) - prior_rows.keys():
+                candidates.pop(identity)
+        items = sorted(candidates.values(), key=lambda item: (timestamp(task.item_time(item)), item['identity']))
         if prior_rows.keys() - candidates.keys():
             raise KeywordTaskError('keyword_web_resume_items_missing', retry=True)
         remaining = [item for item in items if item['identity'] not in prior_rows]
@@ -278,14 +335,17 @@ class Runner:
             rows.append(dict(identity=identity, payload=message, dataset_id=message['dataset_id'],
                              record_key=message['source']['source_record_key']))
         state.update(scope=task.scope, rows=rows)
+        if task.link_discovery:
+            state['link_discovery'] = True
         if not (state.get('web_window_error') or state.get('window_error')):
             cursor, watermark = '', task.until
             if pending:
                 cursor = CURSOR_PREFIX + task.task_id
-                first_pending = timestamp(pending[0]['date'])
-                watermark = max((item['date'] for item in selected if timestamp(item['date']) <= first_pending),
-                                key=timestamp, default=task.since)
-                consumed.update(item['identity'] for item in selected)
+                if not task.link_discovery:
+                    first_pending = timestamp(pending[0]['date'])
+                    watermark = max((item['date'] for item in selected if timestamp(item['date']) <= first_pending),
+                                    key=timestamp, default=task.since)
+                    consumed.update(item['identity'] for item in selected)
             state.update(checkpoint=dict(version=1, cursor=cursor, high_watermark=watermark),
                          consumed=sorted(consumed) if pending else [], pending_items=pending)
         state.pop('web_replan', None)
@@ -415,11 +475,17 @@ class Runner:
             try:
                 if 'rows' not in state or state.get('web_replan'):
                     self.plan(state, pulse)
+                if state.get('link_discovery') and not self.web_discovery_enabled:
+                    raise KeywordTaskError('web_link_discovery_disabled')
                 self.persist(state, pulse)
+                if state.get('link_discovery'):
+                    self.journal.record_links(KeywordTask.parse(state['task']),
+                                              [row['identity'] for row in state['rows']])
                 window_error = state.get('web_window_error') or state.get('window_error')
                 if window_error:
+                    retry_key = 'web_window_retry' if state.get('web_window_error') else 'window_retry'
                     raise KeywordTaskError(window_error, retry=state.get(
-                        'window_retry', window_error != 'google_trends_window_coverage_unconfirmed'))
+                        retry_key, window_error != 'google_trends_window_coverage_unconfirmed'))
             except KeywordTaskError as exc:
                 state['failure'] = dict(message=str(exc), retry=exc.retry)
                 if any(key in state for key in ('web_snapshot_version', 'maps_coverage', 'news_window_scan', 'trends_coverage')):
@@ -458,6 +524,13 @@ class Runner:
         snapshot = task_snapshot(state)
         if snapshot is not None:
             result['search_snapshot'] = snapshot
+        if state.get('link_discovery'):
+            result['link_discovery'] = dict(
+                time_basis='first_observed_at', publication_time_status='unknown',
+                snapshot_task_id=state.get('discovery_snapshot_task_id', state['task']['id']),
+                reused_snapshot=state.get('discovery_reused_snapshot', False),
+                pending_count=len(state.get('pending_items', [])),
+                deduplication_scope=state['scope'], watermark_basis='schedule_until')
         if 'maps_coverage' in state:
             result['maps_review_coverage'] = state['maps_coverage']
         for key in ('news_coverage', 'trends_coverage', 'web_window_coverage'):

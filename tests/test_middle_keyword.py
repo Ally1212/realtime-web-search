@@ -15,7 +15,7 @@ import requests
 
 from scripts.keyword_monitor_acceptance import verify_document, verify_round_deliveries, verify_rounds
 from realtime import serp_worker
-from realtime.middle_keyword import CURSOR_PREFIX, KeywordTask, KeywordTaskError, build_message, read_news, timestamp
+from realtime.middle_keyword import CURSOR_PREFIX, KeywordTask, KeywordTaskDeferred, KeywordTaskError, build_message, read_news, timestamp
 from realtime.middle_keyword_publication import PublicationReader, outside_publication_period, publication_metadata
 from realtime.middle_keyword_runtime import Client, Journal, Runner, Settings, main, settings
 from realtime.discovery import GoogleBlocked, SearchDiscovery
@@ -34,6 +34,7 @@ def web_discovery(count, *, deadline=None):
     discovery.live_collection_stop_at = deadline
     discovery.refresh_web_pages = range(1, 12)
     discovery._attempt = Mock()
+    discovery._select_proxy = Mock(side_effect=GoogleBlocked('google_proxy_unavailable'))
     discovery.transport = Mock()
     discovery.transport.last_serp_response = {
         'upstream_metadata': {'organic_link_counts': {'observed': count, 'saved': count}},
@@ -653,6 +654,302 @@ class KeywordTests(unittest.TestCase):
             scanner.web(parsed, Mock(), set(), state, Mock())
             self.assertEqual(discovery._attempt.call_count, 11)
 
+    def test_web_retries_unresolved_targets_once_and_persists_verified_destinations(self):
+        wrapper = 'https://www.google.com/goto?token=fixture'
+        target = 'https://example.org/article'
+        observation = dict(observed_url=wrapper, target_url=None, resolution_status='unresolved', link=None)
+        rows = {'fixtures': [dict(observation), dict(observation)]}
+        state = {'web_pages': {'fixtures:1': [dict(observation)]}}
+        discovery = web_discovery(0)
+        discovery._select_proxy = Mock(return_value=('http://relay:19001', 'exit'))
+        discovery.transport._resolve_openserp_wrappers.return_value = ({wrapper: target}, 0)
+        save = Mock()
+        SourceScanner.retry_wrapped_targets(discovery, rows, state, save, Mock())
+        self.assertEqual([item['link'] for item in rows['fixtures']], [target, target])
+        self.assertEqual(state['web_pages']['fixtures:1'][0]['target_url'], target)
+        self.assertEqual(state['web_target_resolutions'], {wrapper: target})
+        discovery.transport._resolve_openserp_wrappers.assert_called_once()
+        self.assertEqual(discovery.transport._resolve_openserp_wrappers.call_args.args[0], [wrapper])
+        reopened = json.loads(json.dumps(state))
+        retry_rows = {'fixtures': [dict(observation)]}
+        SourceScanner.retry_wrapped_targets(discovery, retry_rows, reopened, save, Mock())
+        self.assertEqual(retry_rows['fixtures'][0]['link'], target)
+        discovery.transport._resolve_openserp_wrappers.assert_called_once()
+
+    def test_web_target_retry_is_bounded_and_never_invents_a_destination(self):
+        wrapper = 'https://www.google.com/goto?token=fixture'
+        for destination in ('', 'http://127.0.0.1/private', 'https://www.google.com/sorry/index'):
+            with self.subTest(destination=destination):
+                row = dict(observed_url=wrapper, target_url=None, resolution_status='unresolved', link=None)
+                rows = {'fixtures': [row]}
+                state = {'web_pages': {}}
+                discovery = web_discovery(0)
+                discovery._select_proxy = Mock(return_value=('http://relay:19001', 'exit'))
+                discovery.transport._resolve_openserp_wrappers.return_value = ({wrapper: destination}, 0)
+                for _ in range(3):
+                    SourceScanner.retry_wrapped_targets(discovery, rows, state, Mock(), Mock())
+                self.assertIsNone(row['link'])
+                self.assertEqual(discovery.transport._resolve_openserp_wrappers.call_count, 1)
+                self.assertNotIn('checkpoint', state)
+
+    def test_web_completed_pages_retry_targets_before_publication_verification(self):
+        parsed = KeywordTask.parse(dict(task('web-target-retry'), source_platform='google_search'))
+        wrapper = 'https://www.google.com/goto?token=fixture'
+        target = 'https://example.org/article'
+        discovery = web_discovery(0)
+        discovery._attempt.return_value = []
+        discovery.transport.last_serp_response = dict(
+            upstream_metadata=dict(organic_link_counts=dict(observed=1, saved=0)),
+            search_observations=[dict(observed_url=wrapper, target_url=None,
+                                     resolution_status='unresolved', title='Recovered')])
+        discovery._select_proxy = Mock(return_value=('http://relay:19001', 'exit'))
+        discovery.transport._resolve_openserp_wrappers.return_value = ({wrapper: target}, 0)
+        store = Mock()
+        store.connect.return_value.__enter__ = Mock(return_value=Mock())
+        store.connect.return_value.__exit__ = Mock(return_value=False)
+        store.campaign.return_value = {'id': 'fixture-campaign'}
+        state = {'campaign_id': 'fixture-campaign'}
+        with patch('realtime.config.Config') as config, \
+                patch('realtime.campaign_store.CampaignStore', return_value=store), \
+                patch('realtime.serp_store.SerpStore'), \
+                patch.object(serp_worker, 'make_discovery', return_value=discovery), \
+                patch.object(PublicationReader, '__call__', return_value=(
+                    '2026-11-30T05:37:30Z', 'publisher_article_jsonld')):
+            config.return_value.google_web_max_pages = 11
+            items = SourceScanner('google_search', Mock()).web(parsed, Mock(), set(), state, Mock())
+        self.assertEqual([item['link'] for item in items], [target])
+        self.assertIsNone(state['web_window_error'])
+        self.assertEqual(state['web_window_coverage']['unresolved_targets'], 0)
+        self.assertTrue(all(page[0]['target_url'] == target for page in state['web_pages'].values()))
+        self.assertEqual(discovery._attempt.call_count, 11)
+
+    def test_web_link_discovery_requires_explicit_platform_enablement(self):
+        incoming = dict(task('web-discovery-disabled', options={'web_mode': 'link_discovery'}),
+                        source_platform='google_search', spec_id='fixture-spec')
+        fixture = Fixture([incoming])
+        fixture.platform = 'google_search'
+        with patch.dict(os.environ, SEARCHFLOW_WEB_LINK_DISCOVERY_ENABLED='0'), \
+                runtime(fixture) as (runner, _, _):
+            runner.fetch = Mock()
+            runner.tick()
+            runner.fetch.scan.assert_not_called()
+        self.assertEqual(fixture.failures[incoming['id']]['message'], 'web_link_discovery_disabled')
+        self.assertEqual(fixture.submissions, [])
+
+    def test_web_link_discovery_requires_unambiguous_subscription_scope(self):
+        discovered = dict(task('web-discovery-mode', options={'web_mode': 'link_discovery'}),
+                          source_platform='google_search', spec_id='fixture-spec')
+        strict = dict(discovered, payload=dict(discovered['payload'], options=None, source_options=None))
+        self.assertTrue(KeywordTask.parse(discovered).link_discovery)
+        self.assertFalse(KeywordTask.parse(strict).link_discovery)
+        self.assertNotEqual(KeywordTask.parse(discovered).scope, KeywordTask.parse(strict).scope)
+        with self.assertRaisesRegex(KeywordTaskError, 'invalid_web_discovery_scope'):
+            KeywordTask.parse(dict(discovered, schedule_id=None))
+        with self.assertRaisesRegex(KeywordTaskError, 'conflicting_web_keyword_mode'):
+            KeywordTask.parse(dict(discovered, payload=dict(discovered['payload'],
+                                                            source_options={'web_mode': 'publication'})))
+
+    def test_web_link_discovery_retries_only_targets_left_after_first_recovery_pass(self):
+        incoming = dict(task('web-discovery-target-recovery', max_items=1, options={'web_mode': 'link_discovery'}),
+                        source_platform='google_search', spec_id='fixture-spec')
+        first = 'https://www.google.com/goto?token=first'
+        delayed = 'https://www.google.com/goto?token=delayed'
+        discovery = web_discovery(2)
+        discovery._attempt.return_value = []
+        discovery.transport.last_serp_response['search_observations'] = [
+            dict(observed_url=wrapper, target_url=None, resolution_status='unresolved', title=wrapper)
+            for wrapper in (first, delayed)]
+        discovery._select_proxy = Mock(return_value=('http://relay:19001', 'exit'))
+        resolver = discovery.transport._resolve_openserp_wrappers
+        resolver.side_effect = [({first: 'https://example.org/first', delayed: ''}, 0),
+                                ({delayed: 'https://example.org/delayed'}, 0)]
+        store = Mock()
+        store.connect.return_value.__enter__ = Mock(return_value=Mock())
+        store.connect.return_value.__exit__ = Mock(return_value=False)
+        store.campaign.return_value = {'id': 'fixture-campaign'}
+        fixture = Fixture([incoming])
+        fixture.platform = 'google_search'
+        clock = [1000.]
+        wait = Mock(side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay))
+        with patch.dict(os.environ, SEARCHFLOW_WEB_LINK_DISCOVERY_ENABLED='1'), \
+                patch('realtime.config.Config') as config, \
+                patch('realtime.campaign_store.CampaignStore', return_value=store), \
+                patch('realtime.serp_store.SerpStore'), \
+                patch.object(serp_worker, 'make_discovery', return_value=discovery), \
+                patch('realtime.middle_keyword_sources.time.time', side_effect=lambda: clock[0]), \
+                runtime(fixture) as (runner, _, _):
+            config.return_value.google_web_max_pages = 11
+            runner.fetch = SourceScanner('google_search', Mock(), wait=wait)
+            runner.tick()
+        self.assertEqual(sum(call.args[0] for call in wait.call_args_list), 180)
+        self.assertEqual(discovery._attempt.call_count, 11)
+        self.assertEqual([call.args[0] for call in resolver.call_args_list], [[first, delayed], [delayed]])
+        self.assertTrue(fixture.completed[incoming['id']]['result']['web_window_coverage']['snapshot_complete'])
+
+    def test_web_target_followup_reopens_with_same_due_time_and_respects_cutoff(self):
+        wrapper = 'https://www.google.com/goto?token=fixture'
+        rows = {'fixtures': [dict(observed_url=wrapper, link=None)]}
+        state = {'web_target_retry_attempted': [wrapper]}
+        discovery = web_discovery(0, deadline=1300)
+        discovery._select_proxy = Mock(return_value=('http://relay:19001', 'exit'))
+        resolver = discovery.transport._resolve_openserp_wrappers
+        resolver.return_value = ({wrapper: 'https://example.org/recovered'}, 0)
+        save = Mock()
+        scanner = SourceScanner('google_search', Mock(), defer_waits=True)
+        with patch('realtime.middle_keyword_sources.time.time', return_value=1000):
+            with self.assertRaises(KeywordTaskDeferred) as waiting:
+                scanner.followup_wrapped_targets(discovery, rows, state, save, Mock())
+        self.assertEqual(waiting.exception.retry_at, 1180)
+        reopened = json.loads(json.dumps(state))
+        with patch('realtime.middle_keyword_sources.time.time', return_value=1100):
+            with self.assertRaises(KeywordTaskDeferred) as waiting:
+                scanner.followup_wrapped_targets(discovery, rows, reopened, save, Mock())
+        self.assertEqual(waiting.exception.retry_at, 1180)
+        resolver.assert_not_called()
+        discovery.live_collection_stop_at = 1180
+        with patch('realtime.middle_keyword_sources.time.time', return_value=1179):
+            scanner.followup_wrapped_targets(discovery, rows, reopened, save, Mock())
+        resolver.assert_not_called()
+        discovery.live_collection_stop_at = 1300
+        with patch('realtime.middle_keyword_sources.time.time', return_value=1180):
+            scanner.followup_wrapped_targets(discovery, rows, reopened, save, Mock())
+        self.assertEqual(rows['fixtures'][0]['link'], 'https://example.org/recovered')
+        resolver.assert_called_once()
+
+    def test_web_link_discovery_delivers_unknown_publications_and_deduplicates_across_restart(self):
+        options = {'web_mode': 'link_discovery'}
+        first = dict(task('web-discovery-first', options=options, max_items=1),
+                     source_platform='google_search', spec_id='fixture-spec')
+        second = dict(task('web-discovery-second', since=FIRST_UNTIL, until=SECOND_UNTIL,
+                           source_options=options, cursor=CURSOR_PREFIX + first['id']),
+                      source_platform='google_search', spec_id='fixture-spec')
+        third = dict(task('web-discovery-incomplete', since=SECOND_UNTIL, until='2026-11-30T05:40:00Z',
+                          options=options), source_platform='google_search', spec_id='fixture-spec')
+        fourth = dict(task('web-discovery-no-new-links', since=SECOND_UNTIL, until='2026-11-30T05:41:00Z',
+                           options=options), source_platform='google_search', spec_id='fixture-spec')
+        fixture = Fixture([first])
+        fixture.platform = 'google_search'
+        discovery = web_discovery(0)
+        link = 'https://example.org/first'
+        alternate = link + '?srsltid=tracking'
+        later = 'https://example.org/later'
+        incomplete = False
+        phase = 1
+
+        def attempt(provider, query, page):
+            urls = {1: [link, alternate], 11: [later] if phase == 1 else [link]}.get(page, [])
+            if incomplete and page == 2:
+                discovery.transport.last_serp_response = dict(
+                    upstream_metadata=dict(organic_link_counts=dict(observed=1, saved=0)),
+                    search_observations=[dict(observed_url='https://www.google.com/goto?token=fixture',
+                                              target_url=None, resolution_status='unresolved')])
+                return []
+            discovery.transport.last_serp_response = dict(
+                upstream_metadata=dict(organic_link_counts=dict(observed=len(urls), saved=len(urls))))
+            return [Mock(url=url, serp_fields={'title': url}) for url in urls]
+
+        discovery._attempt.side_effect = attempt
+        store = Mock()
+        store.connect.return_value.__enter__ = Mock(return_value=Mock())
+        store.connect.return_value.__exit__ = Mock(return_value=False)
+        store.campaign.return_value = {'id': 'fixture-campaign'}
+        with patch.dict(os.environ, SEARCHFLOW_WEB_LINK_DISCOVERY_ENABLED='1'), \
+                patch('realtime.config.Config') as config, \
+                patch('realtime.campaign_store.CampaignStore', return_value=store), \
+                patch('realtime.serp_store.SerpStore'), \
+                patch.object(serp_worker, 'make_discovery', return_value=discovery), \
+                patch.object(SourceScanner, 'web_publications') as publications, \
+                runtime(fixture) as (runner, path, base):
+            config.return_value.google_web_max_pages = 11
+            runner.fetch = SourceScanner('google_search', Mock())
+            runner.tick()
+            result = fixture.completed[first['id']]
+            self.assertEqual(result['collected_count'], 1)
+            self.assertEqual(result['checkpoint']['high_watermark'], FIRST_UNTIL)
+            self.assertEqual(result['cursor'], second['payload']['cursor'])
+            self.assertTrue(result['result']['web_window_coverage']['snapshot_complete'])
+            phase = 2
+            fixture.tasks.extend([second, third])
+            with closing(sqlite3.connect(path)) as db:
+                restarted = Runner(runner.client, Journal(db), runner.fetch, wait=lambda delay: None)
+                restarted.tick()
+                incomplete = True
+                restarted.tick()
+                self.assertNotIn('checkpoint', restarted.journal.get(third['id']))
+            publications.assert_not_called()
+            self.assertEqual(fixture.completed[second['id']]['collected_count'], 1)
+            self.assertEqual(fixture.completed[second['id']]['cursor'], '')
+            self.assertEqual(fixture.failures[third['id']]['message'], 'google_search_target_unresolved')
+            self.assertFalse(fixture.failures[third['id']]['result']['web_window_coverage']['snapshot_complete'])
+            self.assertEqual(discovery._attempt.call_count, 22)
+            continuation = fixture.completed[second['id']]['result']['link_discovery']
+            self.assertEqual(continuation['snapshot_task_id'], first['id'])
+            self.assertTrue(continuation['reused_snapshot'])
+            self.assertEqual({row['content']['canonical_url'] for row in fixture.submissions}, {link, later})
+            self.assertEqual(len(fixture.submissions), 2)
+            incomplete = False
+            fixture.tasks.append(fourth)
+            runner.tick()
+            self.assertEqual(fixture.completed[fourth['id']]['collected_count'], 0)
+            self.assertTrue(fixture.completed[fourth['id']]['result']['web_window_coverage']['snapshot_complete'])
+            self.assertEqual(len(fixture.submissions), 2)
+            for message in fixture.submissions:
+                self.assertNotIn('published_at', message['content'])
+                metadata = message['content']['metadata']
+                self.assertEqual(message['content']['platform_payload']['published_at'], None)
+                self.assertEqual(metadata['publication_time_status'], 'unknown')
+                self.assertEqual(metadata['first_observed_at'], message['discovery']['discovered_at'])
+                document = fixture.documents[message['source']['source_record_key']]
+                endpoint = base + '/v1/documents/' + document['id']
+                headers = {'Authorization': 'Bearer fixture-consumer'}
+                saved = requests.get(endpoint, headers=headers, timeout=5).json()['document']
+                self.assertNotIn('published_at', saved)
+                self.assertEqual(saved['metadata'], metadata)
+                readback = requests.get(endpoint + '/versions', headers=headers, timeout=5).json()
+                version = readback['versions'][0]
+                self.assertEqual(version['version_id'], document['version_id'])
+                saved.pop('source_platform')
+                expected_hash = hashlib.sha256(json.dumps(saved, sort_keys=True).encode()).hexdigest()
+                self.assertEqual(version['content_hash'], 'sha256:' + expected_hash)
+
+    @unittest.skipUnless(os.getenv('TEST_DATABASE_URL'), 'isolated PostgreSQL required')
+    def test_web_link_discovery_ledger_is_scoped_and_survives_direct_runner_reopen(self):
+        import psycopg
+        from psycopg.conninfo import make_conninfo
+        from uuid import uuid4
+        from realtime.campaign_store import CampaignStore
+        from realtime.config import Config
+        from realtime.middle_direct import DirectTasks
+        from realtime.middle_keyword_runtime import DirectJournal
+        db_url = os.environ['TEST_DATABASE_URL']
+        schema = 'web_discovery_' + uuid4().hex
+        with psycopg.connect(db_url) as db:
+            db.execute(psycopg.sql.SQL('CREATE SCHEMA {}').format(psycopg.sql.Identifier(schema)))
+
+        def cleanup():
+            with psycopg.connect(db_url) as db:
+                db.execute(psycopg.sql.SQL('DROP SCHEMA {} CASCADE').format(psycopg.sql.Identifier(schema)))
+
+        self.addCleanup(cleanup)
+        base = CampaignStore(make_conninfo(db_url, options=f'-c search_path={schema}'))
+        self.addCleanup(base.pool.close)
+        config = Config(default_proxy_profile='direct')
+        first = dict(task('ledger-first', options={'web_mode': 'link_discovery'}),
+                     source_platform='google_search', spec_id='fixture-spec')
+        second = dict(first, id='ledger-next')
+        other = dict(second, schedule_id='second-schedule')
+        with patch.dict(os.environ, SEARCHFLOW_WEB_LINK_DISCOVERY_ENABLED='1'):
+            first = KeywordTask.parse(first)
+            second = KeywordTask.parse(second)
+            other = KeywordTask.parse(other)
+            journal = DirectJournal(DirectTasks(base, Mock(), source='google_web', config=config), {})
+            journal.record_links(first, ['known'])
+            journal.record_links(first, ['known'])
+            reopened = DirectJournal(DirectTasks(base, Mock(), source='google_web', config=config), {})
+            self.assertEqual(reopened.delivered_links(second, ['known', 'fresh']), {'known'})
+            self.assertEqual(reopened.delivered_links(first, ['known']), set())
+            self.assertEqual(reopened.delivered_links(other, ['known']), set())
+
     def test_web_two_rounds_resume_a_partial_page_and_read_a_fixed_version(self):
         first = dict(task('web-resume-first'), source_platform='google_search')
         second_since = '2026-11-30T05:36:50.708314394Z'
@@ -665,15 +962,25 @@ class KeywordTests(unittest.TestCase):
             'title': 'Previous', 'published_at': '2026-11-30T05:37:40Z'})
         fresh = Mock(url='https://example.org/fresh', serp_fields={
             'title': 'Fresh', 'published_at': '2026-11-30T05:38:15Z'})
+        later_page = Mock(url='https://example.org/later', serp_fields={
+            'title': 'Later page', 'published_at': '2026-11-30T05:37:45Z'})
         partial, second_round = True, False
 
         def attempt(provider, query, page):
-            results = [previous] if page == 1 else [fresh] if page == 11 and second_round else []
+            results = {1: [previous], 10: [later_page], 11: [fresh] if second_round else []}.get(page, [])
             discovery.transport.last_serp_response['upstream_metadata'] = {
                 'partial': partial and page == 2,
                 'organic_link_counts': {'saved': len(results), 'observed': len(results)},
             }
             return results
+
+        def run_claim(runner):
+            for _ in range(11):
+                try:
+                    return runner.tick()
+                except KeywordTaskDeferred:
+                    continue
+            self.fail('Web scan did not finish after eleven ticks')
 
         discovery._attempt.side_effect = attempt
         store = Mock()
@@ -684,32 +991,41 @@ class KeywordTests(unittest.TestCase):
                 patch('realtime.serp_store.SerpStore'), patch.object(serp_worker, 'make_discovery', return_value=discovery), \
                 runtime(fixture) as (runner, path, base):
             config.return_value.google_web_max_pages = 11
-            runner.fetch = SourceScanner('google_search', Mock())
-            self.assertTrue(runner.tick())
+            runner.fetch = SourceScanner('google_search', Mock(), defer_waits=True)
+            self.assertTrue(run_claim(runner))
             saved = runner.journal.get(first['id'])
-            self.assertEqual(list(saved['web_pages']), ['fixtures:1'])
+            self.assertEqual(list(saved['web_pages']), ['fixtures:1', *(f'fixtures:{page}' for page in range(3, 12))])
             self.assertNotIn('checkpoint', saved)
-            self.assertEqual(fixture.submissions, [])
+            self.assertNotIn(first['id'], fixture.completed)
             self.assertTrue(fixture.failures[first['id']]['retry'])
+            self.assertEqual(fixture.failures[first['id']]['message'], 'google_search_page_unconfirmed')
+            incomplete = fixture.failures[first['id']]['result']
+            self.assertEqual(incomplete['search_snapshot']['missing_pages'], [{'keyword': 'fixtures', 'page': 2}])
+            self.assertFalse(incomplete['web_window_coverage']['window_complete'])
+            self.assertEqual(incomplete['web_window_coverage']['missing_pages'], 1)
+            self.assertEqual(len(incomplete['document_versions']), 2)
+            self.assertEqual({row['content']['source_url'] for row in fixture.submissions},
+                             {previous.url, later_page.url})
 
             partial = False
             runner.journal.db.close()
             runner.journal = Journal(sqlite3.connect(path))
             fixture.tasks.append(first)
-            self.assertTrue(runner.tick())
+            self.assertTrue(run_claim(runner))
             first_state = runner.journal.get(first['id'])
             self.assertEqual(len(first_state['web_pages']), 11)
-            self.assertEqual(len(first_state['receipts']), 1)
-            self.assertEqual([call.args[2] for call in discovery._attempt.call_args_list], [1, 2, *range(2, 12)])
+            self.assertEqual(len(first_state['receipts']), 2)
+            self.assertEqual([call.args[2] for call in discovery._attempt.call_args_list], [*range(1, 12), 2])
+            self.assertEqual(len(fixture.submissions), 2)
 
             second_round = True
             fixture.tasks.append(second)
-            self.assertTrue(runner.tick())
+            self.assertTrue(run_claim(runner))
             second_state = runner.journal.get(second['id'])
             self.assertEqual(len(second_state['web_pages']), 11)
-            self.assertEqual(len(fixture.documents), 2)
+            self.assertEqual(len(fixture.documents), 3)
             result = fixture.completed[second['id']]
-            self.assertEqual((result['collected_count'], result['ingested_count'], result['duplicate_count']), (2, 1, 1))
+            self.assertEqual((result['collected_count'], result['ingested_count'], result['duplicate_count']), (3, 1, 2))
             evidence = []
             for item in (first, second):
                 result = fixture.completed[item['id']].copy()
@@ -732,7 +1048,92 @@ class KeywordTests(unittest.TestCase):
                 readbacks[receipt['document_id']] = readback
                 source_urls.add(document['source_url'])
             self.assertEqual(verify_round_deliveries(rounds, readbacks.values()), sorted(readbacks))
-            self.assertEqual(source_urls, {previous.url, fresh.url})
+            self.assertEqual(source_urls, {previous.url, later_page.url, fresh.url})
+
+    def test_web_publishes_confirmed_pages_without_requesting_past_a_refusal(self):
+        incoming = dict(task('web-refused'), source_platform='google_search')
+        fixture = Fixture([incoming])
+        fixture.platform = 'google_search'
+        discovery = web_discovery(1)
+        result = Mock(url='https://example.org/confirmed', serp_fields={
+            'title': 'Confirmed', 'published_at': '2026-11-30T05:37:40Z'})
+        discovery._attempt.side_effect = [[result], GoogleBlocked('google_consent', 403)]
+        store = Mock()
+        store.connect.return_value.__enter__ = Mock(return_value=Mock())
+        store.connect.return_value.__exit__ = Mock(return_value=False)
+        store.campaign.return_value = {'id': 'fixture-campaign'}
+        with patch('realtime.config.Config') as config, patch('realtime.campaign_store.CampaignStore', return_value=store), \
+                patch('realtime.serp_store.SerpStore'), patch.object(serp_worker, 'make_discovery', return_value=discovery), \
+                runtime(fixture) as (runner, _, _):
+            config.return_value.google_web_max_pages = 11
+            runner.fetch = SourceScanner('google_search', Mock())
+            self.assertTrue(runner.tick())
+            self.assertNotIn('checkpoint', runner.journal.get(incoming['id']))
+        self.assertEqual([call.args[2] for call in discovery._attempt.call_args_list], [1, 2])
+        failure = fixture.failures[incoming['id']]
+        self.assertFalse(failure['retry'])
+        self.assertEqual(failure['result']['search_snapshot']['failed_pages'],
+                         [{'keyword': 'fixtures', 'page': 2, 'reason': 'google_consent'}])
+        self.assertEqual(len(failure['result']['document_versions']), 1)
+        self.assertEqual(fixture.submissions[0]['content']['source_url'], result.url)
+
+    def test_web_scan_budget_survives_deferred_steps_and_journal_restart(self):
+        incoming = dict(task('web-bounded-admission'), source_platform='google_search')
+        fixture = Fixture([incoming])
+        fixture.platform = 'google_search'
+        discovery = web_discovery(1)
+        pressure = GoogleBlocked('google_web_rate_wait')
+        pressure.retry_after_seconds = 100
+        result = Mock(url='https://example.org/confirmed', serp_fields={
+            'title': 'Confirmed', 'published_at': '2026-11-30T05:37:40Z'})
+        discovery._attempt.side_effect = [[result], pressure, pressure, []]
+        store = Mock()
+        store.connect.return_value.__enter__ = Mock(return_value=Mock())
+        store.connect.return_value.__exit__ = Mock(return_value=False)
+        store.campaign.return_value = {'id': 'fixture-campaign'}
+        clock = [1000.]
+        with patch('realtime.config.Config') as config, patch('realtime.campaign_store.CampaignStore', return_value=store), \
+                patch('realtime.serp_store.SerpStore'), patch.object(serp_worker, 'make_discovery', return_value=discovery), \
+                patch('realtime.middle_keyword_sources.time.time', side_effect=lambda: clock[0]), \
+                runtime(fixture) as (runner, path, _):
+            config.return_value.google_web_max_pages = 11
+            runner.fetch = SourceScanner('google_search', Mock(), defer_waits=True)
+            with self.assertRaises(KeywordTaskDeferred):
+                runner.tick()
+            clock[0] = 1700.
+            with self.assertRaises(KeywordTaskDeferred) as waiting:
+                runner.tick()
+            self.assertEqual(waiting.exception.retry_at, 1800.)
+            runner.journal.db.close()
+            runner.journal = Journal(sqlite3.connect(path))
+            clock[0] = 1800.
+            self.assertTrue(runner.tick())
+            saved = runner.journal.get(incoming['id'])
+            self.assertNotIn('checkpoint', saved)
+            self.assertNotIn(incoming['id'], fixture.completed)
+            self.assertEqual(discovery._attempt.call_args_list[-1].args[2], 2)
+            self.assertEqual(discovery._attempt.call_count, 3)
+            failure = fixture.failures[incoming['id']]
+            self.assertTrue(failure['retry'])
+            self.assertEqual(failure['message'], 'google_search_page_unconfirmed')
+            self.assertEqual(failure['result']['web_window_coverage']['missing_pages'], 10)
+            self.assertEqual(len(failure['result']['document_versions']), 1)
+
+            clock[0] = 1950.
+            discovery.transport.last_serp_response['upstream_metadata']['organic_link_counts'] = {
+                'observed': 0, 'saved': 0,
+            }
+            discovery._attempt.side_effect = None
+            discovery._attempt.return_value = []
+            fixture.tasks.append(incoming)
+            for _ in range(9):
+                with self.assertRaises(KeywordTaskDeferred):
+                    runner.tick()
+            self.assertTrue(runner.tick())
+            self.assertEqual(fixture.completed[incoming['id']]['checkpoint']['high_watermark'], FIRST_UNTIL)
+            self.assertEqual([call.args[2] for call in discovery._attempt.call_args_list],
+                             [1, 2, 2, *range(2, 12)])
+            self.assertEqual(len(fixture.submissions), 1)
 
     def test_web_query_version_discards_pages_from_the_old_date_operator_query(self):
         incoming = task('web-query-version')

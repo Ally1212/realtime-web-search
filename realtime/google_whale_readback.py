@@ -166,6 +166,34 @@ class WhaleReadbackClient:
                      payload_roundtrip_verified=expected_payload is not None)
         return dict(proof=proof, payload=payload)
 
+    def read_link_discovery(self, target, *, expected_payload):
+        from .middle_keyword import WEB_DISCOVERY_ID_PREFIX, timestamp
+        from .serp_fields import public_serp_url
+        if target.source_platform != 'google_search' or not isinstance(expected_payload, dict):
+            raise DomainError('invalid_argument', 'A source-bound discovery payload is required')
+        document, version = self._read_pair(target)
+        proof = self._proof(target, document, version)
+        payload = version.get('platform_payload')
+        if (not isinstance(payload, dict) or digest(payload) != digest(expected_payload)
+                or payload.get('schema_version') != 'searchflow-web-link-discovery-1'
+                or payload.get('time_basis') != 'first_observed_at'
+                or payload.get('publication_time_status') != 'unknown'
+                or payload.get('published_at') is not None
+                or not public_serp_url(payload.get('canonical_url'))
+                or not isinstance(payload.get('identity'), str)
+                or document.get('external_content_id') not in (
+                    WEB_DISCOVERY_ID_PREFIX + payload['identity'], 'google_search:' + payload['identity'])):
+            raise DomainError('source_error', 'Pinned discovery payload differs', 503)
+        try:
+            timestamp(payload.get('first_observed_at'))
+        except (ValueError, OverflowError):
+            raise DomainError('source_error', 'Pinned discovery observation time is invalid', 503) from None
+        proof.update(payload_binding='pinned_version', payload_roundtrip_verified=True,
+                     external_content_id=document['external_content_id'])
+        row = dict(payload, document_id=target.document_id, version_id=target.version_id,
+                   middle_published_at=document.get('published_at'))
+        return dict(proof=proof, row=row)
+
     def read_full_feed_run(self, target, *, expected_candidate):
         """Validate a pinned News/Trending Now candidate, not formal admission.
 

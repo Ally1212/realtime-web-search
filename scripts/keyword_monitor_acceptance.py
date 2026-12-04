@@ -14,6 +14,8 @@ from realtime.middle_keyword import IDENTIFIER, KeywordTask, timestamp
 def verify_source_coverage(result):
     incomplete = any(result.get(key, {}).get('window_complete') is False
                      for key in ('web_window_coverage', 'trends_coverage'))
+    if 'link_discovery' in result:
+        incomplete |= result.get('web_window_coverage', {}).get('snapshot_complete') is not True
     incomplete |= any(proof.get('date_queries_complete') is False or proof.get('unconfirmed_windows')
                       for proof in result.get('news_coverage', {}).values())
     incomplete |= any(proof.get('coverage', {}).get('coverage_complete') is False

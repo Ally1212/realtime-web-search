@@ -47,6 +47,41 @@ class WhaleReadbackTests(unittest.TestCase):
             self.assertEqual(call.kwargs["headers"]["Authorization"],
                              "Bearer secret-consumer-key")
 
+    def test_discovery_readback_never_exports_middle_fallback_as_publication(self):
+        from realtime.middle_keyword import KeywordTask, build_message
+        from realtime.google_data import digest
+        from dataclasses import replace
+        incoming = dict(id='task-1', source_platform='google_search', dataset_id='dataset-3',
+                        schedule_id='schedule-1', spec_id='spec-1', payload=dict(
+                            keyword='fixtures', since='2026-12-04T01:00:00Z', until='2026-12-04T02:00:00Z',
+                            max_items=1, options={'web_mode': 'link_discovery'}))
+        item = dict(identity='a' * 64, link='https://example.org/article', canonical_url='https://example.org/article',
+                    title='Observed title', first_observed_at='2026-12-04T02:01:00Z', matched_term='fixtures')
+        message = build_message(item, KeywordTask.parse(incoming), 'dataset-3', 'agent-1')
+        publication = build_message(dict(item, date='2026-12-04T01:30:00Z'),
+                                    KeywordTask.parse(dict(incoming, payload=dict(incoming['payload'], options={}))),
+                                    'dataset-3', 'agent-1')
+        self.assertNotEqual(message['content']['external_content_id'], publication['content']['external_content_id'])
+        payload = message['content']['platform_payload']
+        document = self.document['document']
+        document.update(external_content_id=message['content']['external_content_id'], published_at='2026-12-04T02:02:00Z')
+        self.version['versions'][0]['platform_payload'] = payload
+        target = replace(TARGET, expected_platform_payload_hash=digest(payload))
+        self.session.request.side_effect = [response(200, self.document), response(200, self.version)]
+        result = self.client.read_link_discovery(target, expected_payload=payload)
+        self.assertIsNone(result['row']['published_at'])
+        self.assertEqual(result['row']['publication_time_status'], 'unknown')
+        self.assertEqual(result['row']['first_observed_at'], item['first_observed_at'])
+        self.assertEqual(result['row']['middle_published_at'], document['published_at'])
+        self.assertTrue(result['proof']['payload_roundtrip_verified'])
+        document['external_content_id'] = 'google_search:' + item['identity']
+        self.session.request.side_effect = [response(200, self.document), response(200, self.version)]
+        self.assertIsNone(self.client.read_link_discovery(target, expected_payload=payload)['row']['published_at'])
+        self.version['versions'][0]['platform_payload'] = dict(payload, title='tampered')
+        self.session.request.side_effect = [response(200, self.document), response(200, self.version)]
+        with self.assertRaises(DomainError):
+            self.client.read_link_discovery(target, expected_payload=payload)
+
     def test_wrong_document_scope_and_version_fail_closed(self):
         for key, bad in (("id", "other"), ("dataset_id", "other"),
                          ("source_platform", "other")):

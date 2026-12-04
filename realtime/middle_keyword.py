@@ -23,6 +23,8 @@ VALIDATION_DATASET = 'validation_raw'
 CAPABILITIES = ('identity', 'title')
 FEED_LIMIT = 100
 CURSOR_PREFIX = 'searchflow-news-v1:'
+WEB_DISCOVERY_MODE = 'link_discovery'
+WEB_DISCOVERY_ID_PREFIX = 'searchflow-web-link:'
 IDENTIFIER = re.compile(r'[a-zA-Z0-9_-]{1,256}')
 TIMESTAMP = re.compile(r'([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?(Z|[+-][0-9]{2}:[0-9]{2})')
 
@@ -64,6 +66,14 @@ class KeywordTask:
     required_capabilities: tuple[str, ...]
     platform: str = PLATFORM
     source_options: dict | None = None
+    web_mode: str = 'publication'
+
+    @property
+    def link_discovery(self):
+        return self.platform == 'google_search' and self.web_mode == WEB_DISCOVERY_MODE
+
+    def item_time(self, item):
+        return item['first_observed_at'] if self.link_discovery else item['date']
 
     @classmethod
     def parse(cls, task):
@@ -97,6 +107,7 @@ class KeywordTask:
         if not isinstance(capabilities, list) or any(value not in CAPABILITIES for value in capabilities):
             raise KeywordTaskError('unsupported_keyword_capability')
         options = None
+        web_mode = 'publication'
         if platform == 'google_maps':
             from .middle_maps_keyword import search_parameters
             options, locale = search_parameters(payload, terms[0])
@@ -113,11 +124,33 @@ class KeywordTask:
                         or value.get('trends_mode', 'regional_hotlist') != 'regional_hotlist'
                         for value in supplied) or payload.get('conditions')):
                     raise KeywordTaskError('unsupported_trends_keyword_mode')
+            elif platform == 'google_search':
+                modes = set()
+                for supplied in (payload.get('options', {}), payload.get('source_options', {})):
+                    if supplied is None:
+                        continue
+                    if not isinstance(supplied, dict):
+                        raise KeywordTaskError('unsupported_web_keyword_mode')
+                    if 'web_mode' in supplied:
+                        mode = supplied['web_mode']
+                        if mode not in ('publication', WEB_DISCOVERY_MODE):
+                            raise KeywordTaskError('unsupported_web_keyword_mode')
+                        modes.add(mode)
+                if len(modes) > 1:
+                    raise KeywordTaskError('conflicting_web_keyword_mode')
+                web_mode = next(iter(modes), web_mode)
+                if web_mode == WEB_DISCOVERY_MODE and (
+                        not all(isinstance(task.get(key), str) and IDENTIFIER.fullmatch(task[key])
+                                for key in ('spec_id', 'schedule_id')) or payload.get('conditions')):
+                    raise KeywordTaskError('invalid_web_discovery_scope')
         scope_parts = [task['dataset_id'], platform, task.get('schedule_id'), task.get('spec_id'), sorted(terms), locale]
         if options is not None:
             scope_parts.append({key: value for key, value in options.items() if key != 'query'})
+        if web_mode == WEB_DISCOVERY_MODE:
+            scope_parts.append(web_mode)
         scope = canonical_hash(scope_parts)
-        return cls(task['id'], terms, since, until, max_items, cursor, locale, scope, tuple(capabilities), platform, options)
+        return cls(task['id'], terms, since, until, max_items, cursor, locale, scope, tuple(capabilities),
+                   platform, options, web_mode)
 
 
 def news_locale(region, language):
@@ -213,8 +246,9 @@ def build_message(item, task, dataset, agent_id, seen_at=None):
     identity = item['identity']
     prefix = 'google-news' if task.platform == PLATFORM else task.platform
     content = dict(external_content_id=prefix + ':' + identity, content_type=item.get('content_type', 'search_result'),
-                   source_url=item['link'], canonical_url=item['canonical_url'],
-                   status='published', published_at=item['date'])
+                   source_url=item['link'], canonical_url=item['canonical_url'], status='published')
+    if not task.link_discovery:
+        content['published_at'] = item['date']
     capabilities = ['identity']
     if item.get('title'):
         content['title'] = item['title']
@@ -232,11 +266,29 @@ def build_message(item, task, dataset, agent_id, seen_at=None):
     record_key = f'{record_prefix}:{identity}'
     if dataset != VALIDATION_DATASET:
         record_key = f'{record_prefix}:{dataset}:{identity}'
-    source = dict(source_platform=task.platform, source_name=(SOURCE_NAME if task.platform == PLATFORM else 'searchflow.' + task.platform + '.keyword'),
+    source_name = SOURCE_NAME if task.platform == PLATFORM else 'searchflow.' + task.platform + '.keyword'
+    discovered_at = observed
+    if task.link_discovery:
+        discovered_at = item['first_observed_at']
+        content['external_content_id'] = WEB_DISCOVERY_ID_PREFIX + identity
+        metadata.update(time_basis='first_observed_at', first_observed_at=discovered_at,
+                        publication_time_status='unknown')
+        content['status'] = 'active'
+        content['metadata'] = {key: metadata[key] for key in (
+            'time_basis', 'first_observed_at', 'publication_time_status')}
+        content['platform_payload'] = dict(
+            schema_version='searchflow-web-link-discovery-1', scope=task.scope, task_id=task.task_id,
+            identity=identity, canonical_url=item['canonical_url'], source_url=item['link'],
+            title=item.get('title'), snippet=item.get('snippet'), matched_keyword=item['matched_term'],
+            first_observed_at=discovered_at, time_basis='first_observed_at',
+            published_at=None, publication_time_status='unknown')
+        source_name = 'searchflow.google_search.link_discovery'
+        record_key = f'web-link-discovery:{dataset}:{task.scope}:{identity}'
+    source = dict(source_platform=task.platform, source_name=source_name,
                   source_record_key=record_key,
                   payload_hash='sha256:' + canonical_hash([content, metadata]),
                   received_at=observed, collection_task_id=task.task_id)
     return dict(schema_version='whale.ingest.v1', dataset_id=dataset, source=source,
                 content=content, provided_capabilities=capabilities,
-                discovery=dict(collector=agent_id, acquisition_type='crawler', discovered_at=observed,
+                discovery=dict(collector=agent_id, acquisition_type='crawler', discovered_at=discovered_at,
                                source_url=item['link'], metadata=dict(metadata, matched_keyword=item['matched_term'])))

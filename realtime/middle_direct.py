@@ -87,6 +87,10 @@ class DirectTasks:
         self.proxy_pool = ProxyPool(config) if config and config.default_proxy_profile != 'direct' else None
         with base.connect() as db:
             db.execute(SCHEMA)
+            if self.platform == 'google_search':
+                from .middle_keyword_runtime import LINK_DISCOVERY_SCHEMA, web_link_discovery_enabled
+                if web_link_discovery_enabled():
+                    db.execute(LINK_DISCOVERY_SCHEMA)
 
     def save(self, state, status='running'):
         with self.base.connect() as db:

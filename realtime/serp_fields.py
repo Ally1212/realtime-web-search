@@ -88,7 +88,8 @@ def public_serp_url(url: str) -> bool:
             return False
         if host == 'localhost' or host.endswith(('.localhost', '.local', '.internal')):
             return False
-        if host in {'google.com', 'www.google.com'} and p.path.rstrip('/') in {'/search', '/url', '/goto', '/sorry'}:
+        if host in {'google.com', 'www.google.com'} and (
+                p.path.rstrip('/') in {'/search', '/url', '/goto', '/sorry'} or p.path.startswith('/sorry/')):
             return False
         try:
             return ipaddress.ip_address(host).is_global
