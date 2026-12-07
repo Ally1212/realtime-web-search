@@ -142,6 +142,7 @@ class WebsiteCollectionRecoveryTests(unittest.TestCase):
         runner.collector.post.return_value = []
         state = dict(middle_query_id='lq', platform_task_ids=['task'], task={'id': 'task'})
         job = dict(id='job', status='running', deadline_at=now()+timedelta(minutes=5), response=state)
+        state['task']['payload'] = {'deadline_at': job['deadline_at'].isoformat()}
         runner.collect = Mock(side_effect=ProductError('proxy_pool_unavailable', 'no proxy', 503))
         runner.advance(job)
         self.assertEqual(state['stage'], 'waiting_for_collection')
@@ -157,7 +158,12 @@ class WebsiteCollectionRecoveryTests(unittest.TestCase):
         with patch('realtime.middle_live_runtime.receipt_query', return_value={}), \
              patch('realtime.middle_live_runtime.processing_receipts', return_value=[{'status': 'unknown'}]):
             runner.advance(job)
-        runner.upload.assert_called_once_with(state)
+        before_submit = runner.upload.call_args.kwargs['before_submit']
+        self.assertTrue(callable(before_submit))
+        runner.upload.assert_called_once_with(state, before_submit=before_submit)
+        before_submit()
+        self.assertIn('ingest_started_at', state)
+        runner.save.assert_called_with(job, state)
         runner.middle.create.assert_not_called()
 
     def test_trends_rate_limit_waits_past_failure_cache_and_then_recovers(self):
@@ -168,6 +174,7 @@ class WebsiteCollectionRecoveryTests(unittest.TestCase):
         runner.middle.status.return_value = {'platform_status': 'running'}
         state = dict(middle_query_id='lq', platform_task_ids=['task'], task={'id': 'task'})
         job = dict(id='job', status='running', deadline_at=now()+timedelta(minutes=5), response=state)
+        state['task']['payload'] = {'deadline_at': job['deadline_at'].isoformat()}
         runner.collect = Mock(side_effect=ProductError('upstream_rate_limited', 'limited', 503))
         with patch('realtime.middle_live_runtime.time.time',return_value=1000):
             runner.advance(job)
@@ -186,7 +193,12 @@ class WebsiteCollectionRecoveryTests(unittest.TestCase):
              patch('realtime.middle_live_runtime.processing_receipts',return_value=[{'status':'unknown'}]):
             runner.advance(job)
         self.assertEqual(runner.collect.call_count,2)
-        runner.upload.assert_called_once_with(state)
+        before_submit = runner.upload.call_args.kwargs['before_submit']
+        self.assertTrue(callable(before_submit))
+        runner.upload.assert_called_once_with(state, before_submit=before_submit)
+        before_submit()
+        self.assertIn('ingest_started_at', state)
+        runner.save.assert_called_with(job, state)
 
     def test_http403_is_sent_to_platform_without_recollecting(self):
         runner = object.__new__(LiveRunner)
@@ -197,6 +209,7 @@ class WebsiteCollectionRecoveryTests(unittest.TestCase):
         runner.collect = Mock(side_effect=ProductError('google_http_403', 'private detail', 503))
         state = dict(middle_query_id='lq', platform_task_ids=['task'], task={'id': 'task'})
         job = dict(id='job', status='running', deadline_at=now()+timedelta(minutes=5), response=state)
+        state['task']['payload'] = {'deadline_at': job['deadline_at'].isoformat()}
         runner.advance(job)
         self.assertEqual(runner.collector.post.call_args.args[1]['message'], 'google_http_403')
         self.assertEqual(runner.store.finish.call_args.args[-1], 'google_http_403')

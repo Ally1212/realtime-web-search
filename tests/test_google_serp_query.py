@@ -483,7 +483,8 @@ class SerpQueryIntegrationTests(unittest.TestCase):
                     dict(id='task-observed', task_type='live_query', source_platform='google_search',
                          dataset_id=config.whale_dataset_id, required_capabilities=['body'],
                          payload=dict(query='observed', region='US', language='en', max_items=10,
-                                      resource_kind='content', live_query_id='lq_observed'))]}
+                                      resource_kind='content', live_query_id='lq_observed',
+                                      deadline_at=job['deadline_at'].isoformat()))]}
                 runner.advance(job, prepare_only=True)
                 job = runner.load_step_job(job)
                 runner.advance(job, owned_only=True)

@@ -463,6 +463,30 @@ class SearchDiscovery:
             return "google_invalid_response"
         return "google_transport_error"
 
+    def _acquire_request_slot(self, cutoff_at):
+        if cutoff_at is None:
+            self.global_limiter.acquire()
+            return
+        stop_at = time.monotonic() + max(0, cutoff_at - time.time())
+        while True:
+            if self.should_continue and not self.should_continue():
+                raise GoogleBlocked('campaign_inactive')
+            remaining = min(cutoff_at - time.time(), stop_at - time.monotonic())
+            if remaining <= 0:
+                raise GoogleBlocked('search_deadline_exceeded')
+            if self.global_limiter.acquire(timeout=min(0.25, remaining)):
+                ready = False
+                try:
+                    if self.should_continue and not self.should_continue():
+                        raise GoogleBlocked('campaign_inactive')
+                    if time.time() >= cutoff_at or time.monotonic() >= stop_at:
+                        raise GoogleBlocked('search_deadline_exceeded')
+                    ready = True
+                    return
+                finally:
+                    if not ready:
+                        self.global_limiter.release()
+
     def _attempt(self, provider: str, query: str, page: int, *, vertical: str = "web") -> list[SearchResult]:
         if vertical == 'images':
             from .image_collection_config import IMAGE_RETIRED_CODE, image_collection_enabled
@@ -521,21 +545,21 @@ class SearchDiscovery:
                 key = (self.proxy_profile, proxy_hash)
                 self._proxy_usage[key] = self._proxy_usage.get(key, 0) + 1
         started = time.monotonic()
+        self._acquire_request_slot(cutoff_at)
         results: list[SearchResult] = []
         failure: Exception | None = None
         requested_at = None
         try:
-            with self.global_limiter:
-                requested_at = datetime.now(timezone.utc).isoformat()
-                if vertical == 'images':
-                    from .google_images import fetch_page
-                    from .image_collection_config import DEFAULT_IMAGE_LIMIT
-                    limit = self.task_options.get('image_max_items', DEFAULT_IMAGE_LIMIT)
-                    results = fetch_page(self.transport, query, page, proxy_url, proxy_key, limit=limit,
-                                         collection_stop_at=cutoff_at)
-                else:
-                    results = self.transport.fetch(provider, query, page, proxy_url, proxy_key=proxy_key,
-                                                   collection_stop_at=cutoff_at)
+            requested_at = datetime.now(timezone.utc).isoformat()
+            if vertical == 'images':
+                from .google_images import fetch_page
+                from .image_collection_config import DEFAULT_IMAGE_LIMIT
+                limit = self.task_options.get('image_max_items', DEFAULT_IMAGE_LIMIT)
+                results = fetch_page(self.transport, query, page, proxy_url, proxy_key, limit=limit,
+                                     collection_stop_at=cutoff_at)
+            else:
+                results = self.transport.fetch(provider, query, page, proxy_url, proxy_key=proxy_key,
+                                               collection_stop_at=cutoff_at)
             return results
         except Exception as exc:
             failure = exc
@@ -551,6 +575,7 @@ class SearchDiscovery:
                 retry_after=retry_after if isinstance(retry_after, (int, float)) else None,
             ) from None
         finally:
+            self.global_limiter.release()
             received_at = datetime.now(timezone.utc).isoformat()
             elapsed = time.monotonic() - started
             code = self._error_code(failure) if failure else ""
