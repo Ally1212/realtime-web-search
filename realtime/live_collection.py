@@ -93,6 +93,11 @@ COLLECTION_ERROR_CODES = COLLECTION_ERROR_CODES | SEARCH_BUDGET_ERRORS
 
 def check_web_first_page(rows, errors, *, before_delivery=False):
     first_page = [row for row in rows if row.get('page') == 1]
+    if first_page:
+        latest = max(enumerate(first_page), key=lambda pair: (str(pair[1].get('completed_at') or ''), pair[0]))[1]
+        if (latest.get('classification') == 'results' and not latest.get('error_code')
+                and latest.get('http_status') in (None, 200)):
+            return
     blocked = any(
         row.get('classification') in ('empty', 'captcha')
         or row.get('error_code') in WEB_FIRST_PAGE_FAILURE_CODES
@@ -168,6 +173,14 @@ def web_rate_retry_at(rows):
     limited = [row for row in rows if row.get('classification') != 'captcha'
                and row.get('error_code') not in WEB_PERMANENT_BLOCK_CODES
                and (row.get('http_status') == 429 or row.get('error_code') == 'google_http_429')]
+    if not limited:
+        return None
+    recovered = {row['page']: str(row.get('completed_at') or '') for row in sorted(
+        rows, key=lambda item: str(item.get('completed_at') or ''))
+        if row.get('classification') == 'results' and not row.get('error_code')}
+    limited = [row for row in limited
+               if recovered.get(row['page'], '') <= str(row.get('completed_at') or '')
+               or ((row.get('response') or {}).get('web_rate_limit') or {}).get('retry_at')]
     if not limited:
         return None
     latest = max(limited, key=lambda row: str(row.get('completed_at') or ''))

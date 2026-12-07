@@ -380,6 +380,7 @@ class SearchDiscovery:
             self.proxy_profile, "public_google" if self.proxy_profile == "private" else None
         )
         minimum_wait: float | None = None
+        verified = {}
         for profile in profiles:
             if not profile:
                 continue
@@ -389,6 +390,19 @@ class SearchDiscovery:
                 keys = verified_proxy_keys(self.proxy_pool, profile, self.transport.region)
                 if not keys:
                     raise GoogleBlocked('serp_locale_unverified')
+                verified['eligible_keys'] = keys
+            retry_round = getattr(self, 'web_proxy_round', None) if provider == 'openserp' else None
+            if retry_round is not None:
+                keys = retry_round.eligible_keys()
+                if 'eligible_keys' in verified:
+                    keys &= verified['eligible_keys']
+                verified['eligible_keys'] = keys
+            attempted_hosts = getattr(self._thread_state, 'live_web_attempted_hosts', None)
+            if provider == 'openserp' and attempted_hosts is not None:
+                keys = {key for key, host in self.proxy_pool.google_retry_candidates(profile).items()
+                        if host not in attempted_hosts}
+                if 'eligible_keys' in verified:
+                    keys &= verified['eligible_keys']
                 verified['eligible_keys'] = keys
             available = self.proxy_pool.available_count(
                 profile, "www.google.com", protocols=protocols,
@@ -426,7 +440,7 @@ class SearchDiscovery:
                 minimum_wait = wait if minimum_wait is None else min(minimum_wait, wait)
                 self.proxy_pool.defer(key, "www.google.com", min(max(wait, 0.1), self.proxy_cooldown_seconds))
         local_wait = self.proxy_pool.next_available_seconds(
-            self.proxy_profile, "www.google.com", protocols=protocols,
+            self.proxy_profile, "www.google.com", protocols=protocols, **verified,
         )
         waits = [float(value) for value in (minimum_wait, local_wait)
                  if isinstance(value, (int, float))]
@@ -456,7 +470,7 @@ class SearchDiscovery:
                 raise GoogleBlocked(IMAGE_RETIRED_CODE)
         if self.should_continue and not self.should_continue():
             raise GoogleBlocked("campaign_inactive")
-        cutoff_at = getattr(self, 'live_collection_stop_at', None) if vertical == 'web' else None
+        cutoff_at = getattr(self, 'live_collection_stop_at', None)
         if cutoff_at is not None and time.time() >= cutoff_at:
             raise GoogleBlocked('search_deadline_exceeded')
         source = f"google_{provider}"
@@ -494,6 +508,9 @@ class SearchDiscovery:
                 (self.locale + "\0" + query).encode("utf-8")
             ).hexdigest()
         proxy_url, proxy_key = self._select_proxy(provider, affinity_key=affinity_key)
+        attempted_hosts = getattr(self._thread_state, 'live_web_attempted_hosts', None)
+        if provider == 'openserp' and proxy_key and attempted_hosts is not None:
+            attempted_hosts.add(self.proxy_pool.google_identity_for_scope(proxy_key, 'openserp')[0])
         if admitted_with_proxy and self.should_continue and not self.should_continue():
             raise GoogleBlocked("campaign_inactive")
         if cutoff_at is not None and time.time() >= cutoff_at:
@@ -514,18 +531,22 @@ class SearchDiscovery:
                     from .google_images import fetch_page
                     from .image_collection_config import DEFAULT_IMAGE_LIMIT
                     limit = self.task_options.get('image_max_items', DEFAULT_IMAGE_LIMIT)
-                    results = fetch_page(self.transport, query, page, proxy_url, proxy_key, limit=limit)
+                    results = fetch_page(self.transport, query, page, proxy_url, proxy_key, limit=limit,
+                                         collection_stop_at=cutoff_at)
                 else:
                     results = self.transport.fetch(provider, query, page, proxy_url, proxy_key=proxy_key,
                                                    collection_stop_at=cutoff_at)
             return results
         except Exception as exc:
             failure = exc
+            code = self._error_code(exc)
             response = getattr(self.transport, 'last_serp_response', None)
             limit = response.get('web_rate_limit') if isinstance(response, dict) else None
             retry_after = limit.get('retry_at') if isinstance(limit, dict) else None
+            if retry_after is None and isinstance(exc, GoogleBlocked):
+                retry_after = exc.retry_after
             raise GoogleBlocked(
-                self._error_code(exc),
+                code,
                 captcha=isinstance(exc, GoogleBlocked) and exc.captcha,
                 retry_after=retry_after if isinstance(retry_after, (int, float)) else None,
             ) from None
@@ -664,6 +685,9 @@ class SearchDiscovery:
                         result_count=len(results),
                         http_status=evidence.get("http_status"),
                     )
+                retry_round = getattr(self, 'web_proxy_round', None) if vertical == 'web' else None
+                if retry_round is not None and provider == 'openserp' and failure:
+                    retry_round.record_failure(proxy_key, code, proxy_delay)
             if self.source_result_recorder:
                 novel = self.novelty_counter([row.url for row in results]) if self.novelty_counter and results else len(results)
                 for name in ("google_web", source):
@@ -697,6 +721,8 @@ class SearchDiscovery:
                 if cached is not None:
                     return cached
             errors = []
+            if getattr(self, 'live_web_failover', False):
+                self._thread_state.live_web_attempted_hosts = set()
             # An empty page is confirmed by at most one backup channel before
             # being cached; a parse failure raises instead and is never cached
             # as "no results".
@@ -707,6 +733,9 @@ class SearchDiscovery:
                     or self.proxy_profile == "direct"
                 )
                 attempts = self.proxy_provider_attempts if proxy_provider else 1
+                if getattr(self, 'live_web_failover', False) and proxy_provider:
+                    from .live_web_failover import MAX_EXIT_ATTEMPTS
+                    attempts = MAX_EXIT_ATTEMPTS
                 results = None
                 attempt = 0
                 while attempts == 0 or attempt < attempts:
@@ -716,6 +745,11 @@ class SearchDiscovery:
                         break
                     except GoogleBlocked as exc:
                         errors.append(exc)
+                        from .live_web_failover import retry_allowed
+                        if retry_allowed(self, provider, exc, attempt):
+                            continue
+                        if getattr(self, 'live_web_failover', False) and provider == 'openserp':
+                            raise
                         if page == 1 and getattr(self, 'require_web_first_page', False):
                             from .live_collection import WEB_FIRST_PAGE_FAILURE_CODES
                             if exc.captcha or exc.reason in WEB_FIRST_PAGE_FAILURE_CODES:
@@ -749,6 +783,8 @@ class SearchDiscovery:
             substantive = [exc for exc in errors if exc.reason != "google_provider_cooling"]
             raise (substantive or errors)[-1]
         finally:
+            if hasattr(self._thread_state, 'live_web_attempted_hosts'):
+                del self._thread_state.live_web_attempted_hosts
             if lease and self.singleflight_releaser:
                 self.singleflight_releaser(cache_key, lease)
 

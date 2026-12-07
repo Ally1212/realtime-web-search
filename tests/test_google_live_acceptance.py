@@ -9,7 +9,8 @@ from dataclasses import replace
 class GoogleLiveAcceptanceTests(unittest.TestCase):
     def payload(self, **changes):
         return dict(query='OpenAI', region='US', language='en', max_items=20,
-                    live_query_id='lq_acceptance', resource_kind='content', **changes)
+                    live_query_id='lq_acceptance', resource_kind='content',
+                    deadline_at='2099-12-07T00:00:00Z', **changes)
 
     def test_twenty_web_items_allow_more_than_one_page(self):
         result = live_payload(self.payload())
@@ -72,7 +73,8 @@ class DirectMultiPageTests(unittest.TestCase):
                      response=dict(organic_results=[dict(link=f'https://example.com/{n}')]))
                 for n in (1, 2)]
         runner.base.connect.return_value.__enter__.return_value.execute.return_value.fetchall.return_value = rows
-        state = dict(campaign_id='campaign', task=dict(id='task', payload=dict(query='battery', live_query_id='lq_test')))
+        state = dict(campaign_id='campaign', task=dict(id='task', payload=dict(
+            query='battery', live_query_id='lq_test', deadline_at='2099-12-07T00:00:00Z')))
         with patch('realtime.middle_direct.task_spec', return_value=dict(keywords=['battery'],
                    sources=['google_web'], options={}, google_pages=2, max_items=2, max_duration_minutes=5)), \
              patch('realtime.serp_worker.run_serp_campaign') as collect, \
@@ -162,6 +164,7 @@ class TrendsRequestTests(unittest.TestCase):
                                       trends_mode='regional_hotlist'))
         payload = {k: v for k, v in request.items() if k not in ('source_platforms', 'dataset_id', 'deadline_seconds')}
         payload['live_query_id'] = 'lq_modes'
+        payload['deadline_at'] = '2099-12-07T00:00:00Z'
         result = live_payload(payload, source='google_trends')
         self.assertEqual(result['sources'], ['google_trends'])
 
@@ -272,7 +275,8 @@ class AllFailedCollectionTests(unittest.TestCase):
         runner.base.connect.return_value.__enter__.return_value.execute.return_value.fetchall.return_value = [
             dict(page=1, classification='captcha', http_status=429, error_code='google_captcha', response={}),
             dict(page=2, classification='results', response={'organic_results': [{'link': 'https://example.org/'}]})]
-        state = dict(campaign_id='campaign', task=dict(id='task', payload=dict(query='battery')))
+        state = dict(campaign_id='campaign', task=dict(id='task', payload=dict(
+            query='battery', deadline_at='2099-12-07T00:00:00Z')))
         with patch('realtime.middle_direct.task_spec', return_value=dict(keywords=['battery'],
                    sources=['google_web'], options={}, google_pages=2, max_items=10, max_duration_minutes=5)), \
              patch('realtime.serp_worker.run_serp_campaign', return_value=()) as collect, self.assertRaises(ValueError) as failure:
@@ -326,7 +330,8 @@ class WebsiteUpstreamFailureTests(unittest.TestCase):
         runner.store=MagicMock();runner.links=MagicMock();runner.save=Mock()
         runner.store.base.connect.return_value.__enter__.return_value.execute.return_value.fetchone.return_value=dict(campaign_id='campaign',status='running')
         runner.links.connect.return_value.__enter__.return_value.execute.return_value.fetchall.return_value=[dict(page=1,classification='rate_limited',http_status=429)]
-        state=dict(task=dict(payload=dict(max_items=20)),platform_task_ids=['task'])
+        state=dict(task=dict(payload=dict(max_items=20, deadline_at='2099-12-07T00:00:00Z')),
+                   platform_task_ids=['task'])
         with patch('realtime.middle_live_runtime.task_spec',return_value=dict(google_pages=1,max_items=20)), \
              patch('realtime.middle_live_runtime.run_serp_campaign',return_value=('google_http_429',)), \
              self.assertRaises(ProductError) as error:

@@ -6,7 +6,8 @@ class ExpandedWebTests(unittest.TestCase):
     def test_default_web_delivers_up_to_contract_limit_and_searches_eleven_pages(self):
         p=parameters(dict(query='OpenAI'))
         self.assertEqual(p['depth'],100)
-        payload=dict(query='OpenAI',resource_kind='content',live_query_id='lq_expanded',max_items=100)
+        payload=dict(query='OpenAI',resource_kind='content',live_query_id='lq_expanded',max_items=100,
+                     deadline_at='2099-12-07T00:00:00Z')
         self.assertEqual(live_payload(payload)['max_pages'],11)
 
 class ContinuePagingTests(unittest.TestCase):
@@ -62,9 +63,12 @@ class RecoveredPageCoverageTests(unittest.TestCase):
         self.assertFalse(result['scope_complete']);self.assertEqual(result['failed_pages'],[8])
         self.assertEqual(result['missing_pages'],[8])
 
-    def test_deadline_prevents_scope_completion_even_with_all_pages_saved(self):
+    def test_deadline_is_reported_separately_when_all_pages_are_saved(self):
         from realtime.middle_live_runtime import collection_coverage
         rows=[dict(page=page,classification='empty' if page==11 else 'results') for page in range(1,12)]
         result=collection_coverage(rows,100,11,90,deadline_exceeded=True)
-        self.assertFalse(result['scope_complete']);self.assertEqual(result['missing_pages'],[])
+        self.assertTrue(result['scope_complete'])
+        self.assertEqual(result['missing_pages'], [])
+        self.assertTrue(result['deadline_exceeded'])
+        self.assertFalse(result['quantity_fulfilled'])
         self.assertEqual(result['stop_reason'],'deadline_exceeded')

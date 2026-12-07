@@ -402,10 +402,11 @@ class GoogleTransport:
                 payload = None
             if response.status_code != 200:
                 failure = self._openserp_error(response.status_code, payload)
-                if vertical == 'web' and failure.reason == 'google_http_429':
+                if vertical == 'web' and response.status_code in (403, 429):
                     from .live_collection import retry_after_timestamp
                     hint = retry_after_timestamp(response.headers.get('Retry-After'), time.time())
-                    if hint is not None:
+                    failure.retry_after = hint
+                    if hint is not None and failure.reason == 'google_http_429':
                         self.local.last_serp_response = {'web_rate_limit': {'retry_at': hint}}
                 self._openserp_evidence(
                     response, raw,

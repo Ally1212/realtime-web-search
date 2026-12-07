@@ -41,7 +41,7 @@ class CollectorRepairTests(unittest.TestCase):
             runner.save = Mock()
             runner.deadline_lookup = Mock(return_value=datetime.fromtimestamp(1180, timezone.utc))
             state = dict(task=dict(id='task', created_at='1970-01-01T00:16:40Z',
-                                   payload=dict(live_query_id='query')))
+                                   payload=dict(live_query_id='query', deadline_at='1970-01-01T00:19:40Z')))
             with self.subTest(source=source), patch('realtime.middle_direct.time.time', return_value=1000):
                 runner.shared_deadline(state, source, 300)
                 self.assertEqual(state['live_hard_deadline_at'], 1180)
@@ -51,26 +51,30 @@ class CollectorRepairTests(unittest.TestCase):
                 runner.shared_deadline(state, source, 300)
             self.assertEqual(state['live_hard_deadline_at'], 1180)
             self.assertEqual(state['collection_deadline_at'], 1155)
+            runner.deadline_lookup.assert_not_called()
 
-    def test_unknown_deadline_is_anchored_to_original_creation(self):
+    def test_unknown_deadline_is_not_replaced_by_a_creation_budget(self):
         runner = DirectTasks.__new__(DirectTasks)
         runner.save = Mock()
         runner.deadline_lookup = None
         state = dict(task=dict(id='task', created_at='1970-01-01T00:16:40Z',
                                payload=dict(live_query_id='query')))
         with patch('realtime.middle_direct.time.time', return_value=1100):
-            runner.shared_deadline(state, 'google_news', 300)
-        self.assertEqual(state['live_hard_deadline_at'], 1120)
-        self.assertEqual(state['collection_deadline_at'], 1095)
+            with self.assertRaises(ProductError) as error:
+                runner.shared_deadline(state, 'google_news', 300)
+        self.assertEqual(error.exception.code, 'deadline_missing')
+        runner.save.assert_not_called()
 
     def test_expired_news_delivery_never_uploads_or_completes(self):
         runner = DirectTasks.__new__(DirectTasks)
         runner.platform = 'google_news'
         runner.pulse, runner.save, runner.collector = Mock(), Mock(), Mock()
-        state = dict(task=dict(id='task'), messages=[], live_hard_deadline_at=1000)
+        state = dict(task=dict(id='task', payload=dict(deadline_at='1970-01-01T00:16:40Z')),
+                     messages=[], live_hard_deadline_at=1000)
         with patch('realtime.middle_direct.time.time', return_value=1001):
-            with self.assertRaisesRegex(ProductError, 'search_deadline_exceeded'):
+            with self.assertRaises(ProductError) as error:
                 runner.advance(state)
+        self.assertEqual(error.exception.code, 'deadline_exceeded')
         runner.collector.post.assert_not_called()
 
     def test_missing_keyword_heartbeat_releases_both_runtime_transports(self):
@@ -285,10 +289,20 @@ class CollectorRepairTests(unittest.TestCase):
         feed = dict(news_results=[accepted], feed_parse_issues=[], feed_item_count=1)
         cap = KeywordTaskError('google_news_feed_may_be_truncated', retry=True)
         transport = KeywordTaskError('google_news_transport_error', retry=True)
+        clock = [1000.]
+
+        def wait(seconds):
+            clock[0] += seconds
+
         with runtime(fixture) as (runner, _, __):
-            runner.fetch = SourceScanner('google_news', Mock())
-            with patch('realtime.middle_keyword_sources.read_news', side_effect=[cap, feed, transport]):
+            runner.fetch = SourceScanner('google_news', Mock(), wait=wait)
+            with patch('realtime.middle_keyword_sources.time.time', side_effect=lambda: clock[0]), \
+                    patch('realtime.middle_keyword_sources.time.monotonic', side_effect=lambda: clock[0]), \
+                    patch('realtime.middle_keyword_sources.read_news',
+                          side_effect=[cap, feed, transport, transport, transport]) as initial_fetch:
                 runner.tick()
+            self.assertEqual([call.kwargs['window'] for call in initial_fetch.call_args_list], [
+                ('2026-11-29', '2026-12-01'), ('2026-11-29', '2026-11-30'), *[('2026-11-30', '2026-12-01')] * 3])
             self.assertEqual(len(fixture.submissions), 1)
             failure = fixture.failures[incoming['id']]
             self.assertEqual(failure['message'], 'google_news_transport_error')

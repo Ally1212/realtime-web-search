@@ -143,7 +143,11 @@ def run_serp_campaign(campaign_id: str, config: Config | None = None,
         discovery.live_collection_stop_at = collection_stop_at
         if collection_stop_at is not None:
             discovery.query_concurrency = 1
-            discovery.proxy_provider_attempts = 1
+            discovery.live_web_failover = True
+            discovery.serp_attempt_recorder = store.record_google_serp_attempt
+            if campaign['proxy_profile'] != 'direct':
+                from .live_web_failover import prefer_recent_successes
+                prefer_recent_successes(discovery, store)
     if should_continue is not None:
         original_continue = discovery.should_continue
         discovery.should_continue = lambda: should_continue() and (original_continue is None or original_continue())

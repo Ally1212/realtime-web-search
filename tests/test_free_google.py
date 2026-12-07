@@ -378,18 +378,26 @@ class FreeGoogleTests(unittest.TestCase):
         self.assertNotIn("do not store", str(transport.last_evidence))
 
     def test_openserp_retains_web_retry_after_as_an_absolute_timestamp(self):
-        session = MagicMock()
-        response = session.get.return_value
-        response.status_code = 429
-        response.content = b'{}'
-        response.headers = {'Retry-After': '240'}
-        response.json.return_value = {}
-        with patch('realtime.free_google.requests.Session', return_value=session), \
-             patch('realtime.free_google.time.time', return_value=1000):
-            transport = GoogleTransport(5, 'en', '')
-            with self.assertRaisesRegex(GoogleBlocked, 'google_http_429'):
-                transport.openserp('AI', 1, None, None)
-        self.assertEqual(transport.last_serp_response['web_rate_limit'], {'retry_at': 1240})
+        for status, payload, reason in (
+            (429, {}, 'google_http_429'),
+            (429, {'error': 'captcha_detected'}, 'google_captcha'),
+            (403, {}, 'google_http_403'),
+        ):
+            with self.subTest(reason=reason):
+                session = MagicMock()
+                response = session.get.return_value
+                response.status_code = status
+                response.content = b'{}'
+                response.headers = {'Retry-After': '240'}
+                response.json.return_value = payload
+                with patch('realtime.free_google.requests.Session', return_value=session), \
+                     patch('realtime.free_google.time.time', return_value=1000):
+                    transport = GoogleTransport(5, 'en', '')
+                    with self.assertRaisesRegex(GoogleBlocked, reason) as blocked:
+                        transport.openserp('AI', 1, None, None)
+                self.assertEqual(blocked.exception.retry_after, 1240)
+                if reason == 'google_http_429':
+                    self.assertEqual(transport.last_serp_response['web_rate_limit'], {'retry_at': 1240})
 
     def test_browser_watchdog_bounds_failure_and_keeps_credentials_out_of_argv(self):
         import subprocess

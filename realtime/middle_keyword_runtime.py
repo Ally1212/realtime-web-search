@@ -284,6 +284,9 @@ class Runner:
         if previous is not None and previous['task'] != binding:
             raise ValueError('keyword task changed after first claim')
         state = previous or {'task': binding, 'agent_id': self.client.agent_id}
+        if previous is None and binding.get('source_platform') == 'google_maps':
+            from .middle_maps_keyword import completion_policy
+            state['maps_completion_policy'] = completion_policy()
         if state['agent_id'] != self.client.agent_id:
             raise ValueError('keyword task journal belongs to another collector')
         if (state.get('failure') or {}).get('retry') is True:
@@ -337,6 +340,12 @@ class Runner:
         state.update(scope=task.scope, rows=rows)
         if task.link_discovery:
             state['link_discovery'] = True
+        if task.platform == 'google_maps':
+            state.pop('maps_timeout_items', None)
+            if state.get('window_error'):
+                state['maps_partial_items'] = items
+            else:
+                state.pop('maps_partial_items', None)
         if not (state.get('web_window_error') or state.get('window_error')):
             cursor, watermark = '', task.until
             if pending:
@@ -424,7 +433,8 @@ class Runner:
                 delay = poll_delay
             except (RuntimeError, ProductError, requests.RequestException) as exc:
                 status = getattr(exc, 'status_code', getattr(exc, 'status', None))
-                if not isinstance(exc, (requests.Timeout, requests.ConnectionError)) and status not in (429, 502, 503, 504):
+                if (not isinstance(exc, (requests.Timeout, requests.ConnectionError))
+                        and status not in (408, 429) and not (isinstance(status, int) and 500 <= status < 600)):
                     raise
                 attempts += 1
                 delay = retry_delay(attempts, getattr(exc, 'retry_after', None), minimum=poll_delay)
@@ -483,25 +493,37 @@ class Runner:
                                               [row['identity'] for row in state['rows']])
                 window_error = state.get('web_window_error') or state.get('window_error')
                 if window_error:
-                    retry_key = 'web_window_retry' if state.get('web_window_error') else 'window_retry'
-                    raise KeywordTaskError(window_error, retry=state.get(
-                        retry_key, window_error != 'google_trends_window_coverage_unconfirmed'))
+                    from .middle_maps_keyword import visible_coverage_warnings
+                    warnings = visible_coverage_warnings(state)
+                    rows = state.get('rows', [])
+                    if warnings and all(self.confirmed(row) for row in rows):
+                        state['maps_visible_warnings'] = warnings
+                        state['checkpoint'] = dict(version=1, cursor='',
+                                                   high_watermark=state['task']['payload']['since'])
+                    else:
+                        retry_key = 'web_window_retry' if state.get('web_window_error') else 'window_retry'
+                        raise KeywordTaskError(window_error, retry=state.get(
+                            retry_key, window_error != 'google_trends_window_coverage_unconfirmed'))
             except KeywordTaskError as exc:
                 state['failure'] = dict(message=str(exc), retry=exc.retry)
-                if any(key in state for key in ('web_snapshot_version', 'maps_coverage', 'news_window_scan', 'trends_coverage')):
+                if 'rows' in state or any(key in state for key in (
+                        'web_snapshot_version', 'maps_coverage', 'news_window_scan', 'trends_coverage')):
                     state['failure']['result'] = self.result(state)
                 if exc.http_status is not None:
                     state['failure'].setdefault('result', {})['upstream_http_status'] = exc.http_status
                 self.journal.save(state)
                 return self.report_failure(state, pulse)
-            rows = state['rows']
-            ingested = sum(row.get('submitted', False) and row['receipt']['status'] == 'accepted' for row in rows)
             checkpoint = state['checkpoint']
+            result = self.result(state)
             state['completion'] = dict(
-                collected_count=len(rows), ingested_count=ingested, duplicate_count=len(rows) - ingested,
+                collected_count=result['collected_count'], ingested_count=result['ingested_count'],
+                duplicate_count=result['duplicate_count'],
                 cursor=checkpoint['cursor'], checkpoint=checkpoint,
-                result=self.result(state),
+                result=result,
             )
+            if state.get('maps_visible_warnings'):
+                from .middle_maps_keyword import VISIBLE_COMPLETION_MESSAGE
+                state['completion']['message'] = VISIBLE_COMPLETION_MESSAGE
             self.journal.save(state)
         pulse()
         response = self.client.task_post(task_id, 'complete', state['completion'])
@@ -516,11 +538,21 @@ class Runner:
                  state['completion']['duplicate_count'], state['checkpoint']['high_watermark'])
 
     def result(self, state):
+        rows = state.get('rows', [])
+        confirmed = [row for row in rows if self.confirmed(row)]
         versions = dict.fromkeys((row['receipt']['document_id'], row['receipt']['version_id'])
-                                 for row in state.get('rows', []) if self.confirmed(row))
+                                 for row in confirmed)
+        ingested = sum(row.get('submitted', False) and row['receipt']['status'] == 'accepted'
+                       for row in confirmed)
+        partial = bool(state.get('maps_visible_warnings')) or bool(confirmed) and bool(
+            state.get('failure') or state.get('web_window_error')
+            or state.get('window_error') or len(confirmed) < len(rows))
         result = dict(document_ids=list(dict.fromkeys(identity for identity, version in versions)),
                       document_versions=[dict(document_id=identity, version_id=version)
-                                         for identity, version in versions])
+                                         for identity, version in versions],
+                      collected_count=len(rows), ingested_count=ingested,
+                      duplicate_count=len(confirmed) - ingested, partial=partial,
+                      delivery_status='partial' if partial else 'complete' if confirmed else 'none')
         snapshot = task_snapshot(state)
         if snapshot is not None:
             result['search_snapshot'] = snapshot
@@ -533,7 +565,12 @@ class Runner:
                 deduplication_scope=state['scope'], watermark_basis='schedule_until')
         if 'maps_coverage' in state:
             result['maps_review_coverage'] = state['maps_coverage']
-        for key in ('news_coverage', 'trends_coverage', 'web_window_coverage'):
+        if state.get('maps_visible_warnings'):
+            from .middle_maps_keyword import VISIBLE_COMPLETION_MESSAGE
+            result.update(completion_scope='visible_results', scope_complete=False, window_complete=False,
+                          checkpoint_advanced=False, coverage_warnings=state['maps_visible_warnings'],
+                          message=VISIBLE_COMPLETION_MESSAGE)
+        for key in ('news_coverage', 'news_unverified_items', 'trends_coverage', 'web_window_coverage'):
             if key in state:
                 result[key] = state[key]
         return result

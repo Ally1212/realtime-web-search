@@ -2,6 +2,8 @@
 from copy import deepcopy
 from datetime import datetime, timezone
 import json
+import time
+from .middle_collector import DEADLINE_ERRORS, collection_deadline, delivery_deadline, mark_live_submission
 from .middle_maps_contract import (
     CAPABILITIES, MAPS_MESSAGE_BUDGET, bound_maps_parameters, place_delivery, task_parameters, query_snapshot,
     snapshot_message, snapshot_place, snapshot_places,
@@ -57,6 +59,14 @@ class MapsPhases:
         if prepare_only:
             return None
         task_id = state['platform_task_ids'][0]
+        if status['platform_status'] not in ('succeeded', 'partial'):
+            try:
+                delivery_deadline(state)
+            except ProductError as exc:
+                if exc.code not in DEADLINE_ERRORS:
+                    raise
+                state.update(collection_error=exc.code, stage='collection_failed')
+                self.save(job, state)
         if state.get('collection_error'):
             # Persisted before notifying the platform: unknown fail responses
             # must never cause a new paid/provider search on restart.
@@ -64,12 +74,14 @@ class MapsPhases:
                 agent_id=self.collector.agent_id, message=state['collection_error'], cursor='', retry=False))
             raise ProductError(state['collection_error'], '地图采集失败，未写入零结果快照', 502)
         if 'messages' not in state and not state.get('message'):
+            deadline = collection_deadline(state['task']['payload'])
             parameters = task_parameters(state['task'], query_id=state['middle_query_id'],
                                          task_id=task_id, expected_parameters=expected_parameters)
             self.task_heartbeat(task_id)
             if not parameters.get('location'):
                 from .maps_location import location_text, resolve
-                resolution = state.get('location_resolution') or resolve(location_text(parameters['query']), region='', language=parameters['language'])
+                resolution = state.get('location_resolution') or resolve(location_text(parameters['query']), region='',
+                                                                         language=parameters['language'], deadline_at=deadline)
                 parameters['location'] = resolution['location']
                 state['location_resolution'] = resolution
                 state['resolved_parameters'] = parameters
@@ -88,9 +100,8 @@ class MapsPhases:
             pulse.start()
             try:
                 try:
-                    deadline = status.get('deadline_at')
-                    result = (self.search(parameters, deadline_at=datetime.fromisoformat(deadline))
-                              if deadline else self.search(parameters))
+                    collection_deadline(state['task']['payload'])
+                    result = self.search(parameters, deadline_at=deadline)
                 finally:
                     stopped.set()
                     pulse.join()
@@ -104,7 +115,7 @@ class MapsPhases:
                 payload['original_request'] = state['task']['payload']
                 state['maps_context'], state['messages'] = place_delivery(payload)
             except ProductError as exc:
-                if not exc.code.startswith('maps_'):
+                if not exc.code.startswith('maps_') and exc.code not in DEADLINE_ERRORS:
                     raise
                 state.update(collection_error=exc.code, stage='collection_failed')
                 self.save(job, state)
@@ -120,7 +131,12 @@ class MapsPhases:
     def advance_places(self, job, state, task_id, status):
         messages = state['messages']
         if 'receipts' not in state:
-            receipts = persist_places(self.collector, messages)
+            deadline = delivery_deadline(state)
+            def before_submit():
+                mark_live_submission(state)
+                self.save(job, state)
+            receipts = persist_places(self.collector, messages, allow_submit=time.time() < deadline,
+                                      before_submit=before_submit)
             if receipts is None:
                 return None
             state.update(receipts=receipts, stage='completion_pending')
@@ -128,6 +144,7 @@ class MapsPhases:
         receipts = state['receipts']
         ids = [r['document_id'] for r in receipts]
         if status not in ('succeeded', 'partial'):
+            delivery_deadline(state)
             from .middle_live_runtime import collection_result
             try:
                 self.collector.post('/v1/collection/tasks/' + task_id + '/complete', dict(
@@ -199,9 +216,14 @@ class MapsPhases:
             )
             if receipt['status'] == 'unknown' or legacy_rejected_candidate or (
                     pending_without_version and state.get('repacked_after_413')):
+                if time.time() >= delivery_deadline(state):
+                    return None
+                def before_submit():
+                    mark_live_submission(state)
+                    self.save(job, state)
                 # Collector transport must attach X-Ingest-Class: realtime.
                 try:
-                    self.collector.upload_realtime([message])
+                    self.collector.upload_realtime([message], before_submit=before_submit)
                 except ProductError as exc:
                     if getattr(exc, 'status_code', None) != 413:
                         raise
@@ -287,7 +309,8 @@ def process_middle_pending(base, phases, *, limit=1, rows=None, prepare_only=Fal
                 field_mask=payload.get('schema_version','searchflow-maps-query-1'), sku='middle_maps_snapshot'))
         except ProductError as exc:
             if exc.code in ('middle_rate_limited', 'middle_transport_unknown', 'middle_collector_failed',
-                            'middle_unavailable', 'middle_snapshot_unavailable', 'maps_geocoder_unavailable'):
+                            'middle_unavailable', 'middle_snapshot_unavailable', 'maps_geocoder_unavailable',
+                            'middle_ingest_preflight_failed', 'middle_ingest_backpressure'):
                 from datetime import timedelta
                 state = store_middle_state(base, job)
                 state['retry_not_before'] = (datetime.now(timezone.utc) + timedelta(

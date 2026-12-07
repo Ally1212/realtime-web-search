@@ -91,7 +91,8 @@ def test_resumed_website_job_rejects_blocked_page_before_new_search(modules, mon
     monkeypatch.setattr(modules.middle_live_runtime, 'task_spec', Mock(return_value=dict(
         google_pages=11, max_items=20, page_size=10, options={})))
     job = dict(id='job', parameters={'query': 'battery'}, deadline_at=datetime.now(timezone.utc) + timedelta(minutes=5))
-    state = dict(task={'payload': {'max_items': 20}}, platform_task_ids=['task'])
+    state = dict(task={'payload': {'max_items': 20, 'deadline_at': job['deadline_at'].isoformat()}},
+                 platform_task_ids=['task'])
     with pytest.raises(ProductError) as failure:
         runner.collect(job, state)
     assert failure.value.code == 'serp_page1_blocked'
@@ -125,6 +126,7 @@ def test_blocked_homepage_reports_terminal_failure_without_ingesting(modules):
                  platform_status='pending', messages=[])
     job = dict(id='job', account_id='owner', status='running', response=state,
                deadline_at=datetime.now(timezone.utc) + timedelta(minutes=5))
+    state['task']['payload'] = {'deadline_at': job['deadline_at'].isoformat()}
     runner.advance(job)
     runner.collector.post.assert_called_once_with(
         '/v1/collection/tasks/task_1/fail',
@@ -134,6 +136,7 @@ def test_blocked_homepage_reports_terminal_failure_without_ingesting(modules):
 
 
 def test_resumed_platform_task_rejects_blocked_page_before_new_search(modules, monkeypatch):
+    from datetime import datetime, timedelta, timezone
     import time
 
     runner = object.__new__(modules.middle_direct.DirectTasks)
@@ -145,7 +148,8 @@ def test_resumed_platform_task_rejects_blocked_page_before_new_search(modules, m
     monkeypatch.setattr(modules.serp_worker, 'run_serp_campaign', collect)
     monkeypatch.setattr(modules.middle_direct, 'task_spec', Mock(return_value=dict(
         keywords=['battery'], sources=['google_web'], options={}, google_pages=11, max_items=20, page_size=10)))
-    state = dict(task={'id': 'task', 'payload': {'live_query_id': 'lq_test'}},
+    state = dict(task={'id': 'task', 'payload': {'live_query_id': 'lq_test',
+                 'deadline_at': (datetime.now(timezone.utc)+timedelta(minutes=5)).isoformat()}},
                  web_hard_deadline_at=time.time() + 300, collection_deadline_at=time.time() + 300)
     with pytest.raises(ProductError) as failure:
         runner.collect(state)

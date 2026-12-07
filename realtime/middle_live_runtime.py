@@ -12,7 +12,7 @@ import os
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta
 from itertools import cycle
@@ -23,6 +23,7 @@ from psycopg.types.json import Jsonb
 from .config import Config
 from .product import ProductStore, ProductError, now
 from .middle_platform_client import SearchMiddlePlatformClient, SOURCE_PLATFORMS
+from .middle_collector import DEADLINE_ERRORS, collection_deadline, delivery_deadline, mark_live_submission
 from .google_whale_readback import WhaleReadbackClient, ReadbackTarget
 from .google_data import digest
 from .google_serp_domains import annotate
@@ -430,6 +431,8 @@ def owned_claim_job(task, jobs, config):
 
 
 class LiveRunner:
+    lease_capacity = None
+
     def __init__(self, config, consumer_key, *, source=None, additional_sources=None):
         task_types = tuple(kind for kind in ('live_query', 'keyword_search') if kind in config.whale_supported_task_types)
         if not task_types:
@@ -478,10 +481,11 @@ class LiveRunner:
 
     def heartbeat(self, job, state):
         current = self.store.job(job['account_id'], str(job['id']))
-        if current['status'] == 'cancelled' or job['deadline_at'] < now():
+        if current['status'] == 'cancelled':
             self.middle.cancel(state['middle_query_id'])
             self.stop_campaign(state)
             raise ProductError('cancelled', '中台请求已取消', 409)
+        delivery_deadline(state)
         result = self.collector.post('/v1/collection/tasks/'+state['platform_task_ids'][0]+'/heartbeat',
                                      dict(agent_id=self.collector.agent_id))
         # A platform control signal is not permission to finish a cancelled task.
@@ -517,6 +521,7 @@ class LiveRunner:
                 web_region=job['parameters']['region'], web_language=job['parameters']['language'],
                 customer_private=True))
         else:
+            collection_deadline(state['task']['payload'])
             spec = task_spec(state['task'], self.config, source=self.source)
         realtime_serp = self.source == 'google_web' and job.get('serp_run', False)
         if realtime_serp:
@@ -558,6 +563,9 @@ class LiveRunner:
         stop_at = job['deadline_at'].timestamp() - reserve.get(self.source, 0)
         if precollect:
             stop_at = min(stop_at, (job['enqueued_at'] + timedelta(seconds=REALTIME_COLLECTION_SECONDS)).timestamp())
+        else:
+            stop_at = min(stop_at, collection_deadline(state['task']['payload']).timestamp()
+                          - reserve.get(self.source, 0))
         if self.source == 'google_images':
             check_image_backoff(rows, deadline=stop_at, requested=spec['max_items'], now=time.time())
         initial_pass = needs_collection(self.source, rows, spec['google_pages'])
@@ -587,7 +595,7 @@ class LiveRunner:
             resume = {'skip_web_pages': pages} if self.source == 'google_web' and pages else {}
             if getattr(self, 'proxy_pool', None) is not None:
                 resume['proxy_pool'] = self.proxy_pool
-            if self.source in ('google_web', 'google_news', 'google_trends'):
+            if self.source in ('google_web', 'google_news', 'google_trends', 'google_images'):
                 resume['collection_stop_at'] = stop_at
             if self.source in ('google_news', 'google_trends'):
                 def show_proxy_switch():
@@ -852,24 +860,27 @@ class LiveRunner:
         else:
             self.save(job, state)
 
-    def upload(self, state):
+    def upload(self, state, *, before_submit=None):
         # No global uploads flag and no unrelated outbox: only this owned batch.
         # Large 100-link queries must be split so the platform does not reject
         # the whole batch with HTTP 413.
         size = getattr(getattr(self, 'config', None), 'whale_ingest_batch_size', 50)
         for chunk in ingest_batches(state['messages'], size):
-            self.upload_batch(chunk)
+            self.upload_batch(chunk, before_submit=before_submit)
 
-    def upload_batch(self, chunk):
+    def upload_batch(self, chunk, *, before_submit=None):
         if len(chunk) == 1 and len(json.dumps(chunk, default=str).encode()) > 1_000_000:
             raise ProductError('middle_ingest_rejected', '单条网页观察超出中台上传限制', 503)
+        self.collector.preflight_ingest(chunk, ingest_class='realtime')
+        if before_submit is not None:
+            before_submit()
         r = self.collector.session.post(self.collector.base_url+'/v1/documents/bulk',
                 json=chunk, headers={'Authorization':'Bearer '+self.config.whale_collector_api_key,
                                      'X-Ingest-Class':'realtime'}, timeout=20, allow_redirects=False)
         if r.status_code == 413 and len(chunk) > 1:
             middle = len(chunk) // 2
-            self.upload_batch(chunk[:middle])
-            self.upload_batch(chunk[middle:])
+            self.upload_batch(chunk[:middle], before_submit=before_submit)
+            self.upload_batch(chunk[middle:], before_submit=before_submit)
             return
         if r.status_code in (400,401,403,413):
             raise ProductError('middle_ingest_rejected', '中台拒绝入库，请检查任务契约与上传大小', 503)
@@ -879,8 +890,62 @@ class LiveRunner:
         if not isinstance(response, list) or len(response) != len(chunk):
             raise ValueError('Bulk response length differs')
 
+    def claim_website_task(self, job, state, fast_path):
+        with self.lease_capacity.claim_slot() if self.lease_capacity is not None else nullcontext(True) as available:
+            if not available:
+                return False
+            capability_source = self.source if self.source in ('google_news', 'google_trends') else self.collector.source
+            claimed = self.collector.post('/v1/collection/tasks/claim', dict(agent_id=self.collector.agent_id,
+                supported_task_types=['live_query'], supported_platforms=[self.config.whale_source_platform],
+                declared_capabilities=[*collector_capabilities(capability_source),
+                                       *(['body'] if self.source == 'google_web' else [])], limit=1)).get('tasks') or []
+            if not claimed:
+                if fast_path and not state.get('middle_claim_waiting'):
+                    state['middle_claim_waiting'] = True
+                    state['middle_status_check_at'] = time.time() + 15
+                    self.save(job, state)
+                return False
+            task = claimed[0]
+            try:
+                collection_deadline(task.get('payload'))
+            except ProductError as exc:
+                self.collector.post('/v1/collection/tasks/'+task['id']+'/fail',
+                                    dict(agent_id=self.collector.agent_id, message=exc.code, retry=False))
+                if task['id'] == state['platform_task_ids'][0]:
+                    state['task'] = task
+                    self.stop_campaign(state, 'failed')
+                    self.store.finish(job['id'], 'failed', state, exc.code)
+                return False
+            keys = ('id', 'task_type', 'dataset_id', 'source_platform', 'payload', 'required_capabilities')
+            binding = {key: task[key] for key in keys if key in task}
+            if (task['id'] != state['platform_task_ids'][0]
+                    or task['payload']['live_query_id'] != state['middle_query_id']):
+                with self.store.base.connect() as db:
+                    candidates = db.execute("SELECT * FROM sf_jobs WHERE parameters->>'provider'='middle' AND status IN('queued','running') AND response->'platform_task_ids' ? %s", (task['id'],)).fetchall()
+                target = owned_claim_job(task, candidates, self.config)
+                if target is None:
+                    self.direct.accept(task)
+                else:
+                    target_state = copy.deepcopy(target['response'])
+                    if not target_state.get('task'):
+                        target_state['task'] = binding
+                        self.save(target, target_state)
+                return False
+            state['task'] = binding
+            self.save(job, state)
+            return True
+
     def advance(self, job, *, admission_only=False, defer_readback=False, prepare_only=False, owned_only=False):
         state = job['response'] or {}
+        if state.get('stage') == 'readback_pending' and job['status'] != 'cancelled':
+            if not defer_readback:
+                self.finish_readback(job, state)
+            return
+        if state.get('receipts') and job['status'] != 'cancelled':
+            status = self.middle.status(state['middle_query_id'])
+            if status['platform_status'] in ('succeeded', 'partial'):
+                self.authorize_readback(job, state, defer_readback=defer_readback)
+                return
         if job.get('serp_run') and state.get('realtime_prepared') and not state.get('middle_query_id'):
             with self.store.base.connect() as db:
                 db.execute("""UPDATE sf_google_realtime_serp_runs SET
@@ -930,7 +995,7 @@ class LiveRunner:
                 state.update(credit_reservation='not_requested', stage='proxy_pool_unavailable')
                 self.store.finish(job['id'], 'failed', state, 'proxy_pool_unavailable')
                 return
-            if not prepare_only:
+            if not prepare_only and self.lease_capacity is None:
                 self.collector.register()
             p = {k:v for k,v in job['parameters'].items() if k in ('query','source','region','language','trends_mode','trends_time_range','max_items')}
             website_web = p.get('source') == 'google_web' and job.get('queue_expires_at')
@@ -942,7 +1007,15 @@ class LiveRunner:
             self.save(job, state)
         if admission_only:
             return
-        if job['status'] == 'cancelled' or job['deadline_at'] < now():
+        settling = False
+        if state.get('task') and job['status'] != 'cancelled':
+            try:
+                hard_deadline = delivery_deadline(state)
+                settling = bool(state.get('ingest_started_at') is not None and time.time() >= hard_deadline)
+            except ProductError as exc:
+                self.fail_collection(job, state, exc.code)
+                return
+        if job['status'] == 'cancelled' or job['deadline_at'] < now() and not settling:
             code = state.get('collection_failure_code') or state.get('collection_retry_code')
             if job['status'] != 'cancelled' and code and state.get('task'):
                 self.fail_collection(job, state, code)
@@ -955,7 +1028,7 @@ class LiveRunner:
                 with self.store.base.connect() as db:
                     db.execute("UPDATE sf_jobs SET response=response||%s WHERE id=%s", (Jsonb(dict(stage='cancelled_synced')), job['id']))
             return
-        if not (prepare_only or owned_only):
+        if self.lease_capacity is None and not (prepare_only or owned_only):
             self.collector.heartbeat(1)
         # A validated create receipt supplies the task identity and deadline.
         # The task heartbeat remains authoritative for the right to collect.
@@ -977,51 +1050,19 @@ class LiveRunner:
             code = (state.get('collection_failure_code') or state.get('collection_retry_code')
                     if status['platform_status'] == 'failed' else None)
             self.store.finish(job['id'], 'failed' if status['platform_status']=='failed' else 'cancelled', state, code or 'middle_'+status['platform_status']); return
-        if status.get('deadline_at') and status['platform_status'] not in ('succeeded','partial'):
-            deadline = min(job['deadline_at'], datetime.fromisoformat(status['deadline_at']))
-            if deadline <= now():
-                if state.get('task'):
-                    self.fail_collection(job, state, 'search_deadline_exceeded')
-                else:
-                    self.middle.cancel(state['middle_query_id'])
-                    self.store.finish(job['id'], 'failed', state, 'search_deadline_exceeded')
-                return
-            job = dict(job, deadline_at=deadline)
         if status['platform_status'] not in ('succeeded','partial'):
             if not state.get('task'):
                 if owned_only:
                     return
-                if not prepare_only:
+                if not prepare_only and self.lease_capacity is None:
                     self.collector.register()
-                capability_source = self.source if self.source in ('google_news', 'google_trends') else self.collector.source
-                claimed = self.collector.post('/v1/collection/tasks/claim', dict(agent_id=self.collector.agent_id,
-                    supported_task_types=['live_query'], supported_platforms=[self.config.whale_source_platform],
-                    declared_capabilities=[*collector_capabilities(capability_source),
-                                           *(['body'] if self.source == 'google_web' else [])], limit=1)).get('tasks') or []
-                if not claimed:
-                    if fast_path and not state.get('middle_claim_waiting'):
-                        state['middle_claim_waiting'] = True
-                        state['middle_status_check_at'] = time.time() + 15
-                        self.save(job, state)
+                if not self.claim_website_task(job, state, fast_path):
                     return
-                task = claimed[0]
-                if (task['id'] != state['platform_task_ids'][0]
-                        or task['payload']['live_query_id'] != state['middle_query_id']):
-                    # Shared Google platform: bind to its owned job, not the
-                    # job whose iteration happened to perform the claim.
-                    with self.store.base.connect() as db:
-                        candidates = db.execute("SELECT * FROM sf_jobs WHERE parameters->>'provider'='middle' AND status IN('queued','running') AND response->'platform_task_ids' ? %s", (task['id'],)).fetchall()
-                    target = owned_claim_job(task, candidates, self.config)
-                    if target is None:
-                        self.direct.accept(task)
-                        return
-                    target_state = copy.deepcopy(target['response'])
-                    if target_state.get('task'):
-                        return  # Its worker already owns the persisted binding.
-                    target_state['task'] = {k:task[k] for k in ('id','task_type','dataset_id','source_platform','payload','required_capabilities') if k in task}
-                    self.save(target, target_state)
-                    return
-                state['task'] = {k:task[k] for k in ('id','task_type','dataset_id','source_platform','payload','required_capabilities') if k in task}; self.save(job,state)
+            try:
+                delivery_deadline(state)
+            except ProductError as exc:
+                self.fail_collection(job, state, exc.code)
+                return
             if prepare_only:
                 return
             try: self.heartbeat(job, state)
@@ -1050,7 +1091,7 @@ class LiveRunner:
                         self.save(job, state)
                         return
                     except ProductError as exc:
-                        if exc.code not in COLLECTION_ERROR_CODES:
+                        if exc.code not in (*COLLECTION_ERROR_CODES, *DEADLINE_ERRORS):
                             raise
                         if (exc.code in RETRYABLE_COLLECTION_CODES and self.source != 'google_images'
                                 and not (self.source == 'google_web' and exc.code == 'upstream_rate_limited')):
@@ -1096,8 +1137,13 @@ class LiveRunner:
             if any(e['status']=='failed' for e in entries):
                 raise ProductError('middle_persistence_failed','中台持久化失败',503)
             if any(e['status'] in ('unknown',) for e in entries):
+                if time.time() >= delivery_deadline(state):
+                    return
                 batch = image_upload_batch(state['messages'], entries) if 'image_partial' in state else state['messages']
-                self.upload({**state, 'messages': batch})
+                def before_submit():
+                    mark_live_submission(state)
+                    self.save(job, state)
+                self.upload({**state, 'messages': batch}, before_submit=before_submit)
                 return
             if any(e['status'] not in ('accepted','duplicate') for e in entries): return
             state['receipts']=entries;self.save(job,state)
@@ -1116,8 +1162,9 @@ class LiveRunner:
                 raise
             status=self.middle.status(state['middle_query_id'])
         if status['platform_status'] not in ('succeeded','partial'): return
-        # Independent authorization check through live results, then pin receipt
-        # versions (not whichever version happens to be current now).
+        self.authorize_readback(job, state, defer_readback=defer_readback)
+
+    def authorize_readback(self, job, state, *, defer_readback=False):
         results=self.middle.results_page(state['middle_query_id'],limit=100)
         returned={i['document'].get('ID',i['document'].get('id')) for i in results['items']}
         if returned != {e['document_id'] for e in state['receipts']}:
@@ -1167,7 +1214,8 @@ class LiveRunner:
     def handle_step_error(self, job, exc):
         if isinstance(exc, ProductError) and exc.code in (
                 'middle_unauthorized','middle_entitlement_denied','middle_credit_required',
-                'middle_persistence_failed','middle_empty_results','middle_completion_invalid','middle_ingest_rejected'):
+                'middle_persistence_failed','middle_empty_results','middle_completion_invalid','middle_ingest_rejected',
+                *DEADLINE_ERRORS):
             current = self.store.job(job['account_id'], str(job['id']))
             state = current['response'] or {}
             if state.get('middle_query_id'):
@@ -1185,9 +1233,8 @@ class LiveRunner:
 
         direct_source = 'google_web' if SOURCE_PLATFORMS[self.source] == 'google_search' else self.source
         middle = getattr(self, 'middle', None)
-        lookup = middle.collection_deadline if middle is not None else None
         self.direct = DirectTasks(self.store.base, self.collector, source=direct_source,
-                                  config=self.config, deadline_lookup=lookup)
+                                  config=self.config)
         dispatch = {direct_source: self.direct}
         runners = {self.source: self}
         if direct_source == 'google_web' and getattr(self, 'live_enabled', True):
@@ -1220,9 +1267,7 @@ class LiveRunner:
                 source=source, dataset_id=runner.config.whale_dataset_id) if self.live_enabled else None)
             runner.reader = (WhaleReadbackClient(self.collector.base_url, consumer_key, min_interval_seconds=2)
                              if self.live_enabled else None)
-            lookup = runner.middle.collection_deadline if runner.middle is not None else None
-            runner.direct = DirectTasks(self.store.base, self.collector, source=source, config=runner.config,
-                                        deadline_lookup=lookup)
+            runner.direct = DirectTasks(self.store.base, self.collector, source=source, config=runner.config)
             runners[source] = runner
             dispatch[source] = runner.direct
         serial_sources = {source: direct for source, direct in dispatch.items()
@@ -1243,7 +1288,6 @@ class LiveRunner:
             raise ValueError('Maps execution_concurrency must be an integer from 1 to 100')
         consumer_key, _ = self.additional_sources['google_maps']
         middle = MapsMiddlePlatformClient(self.collector.base_url, consumer_key)
-        direct.deadline_lookup = middle.collection_deadline
         phases = MapsPhases(middle=middle, collector=direct.collector,
                             save=LocalJobStore(self.store.base).save_middle_state,
                             search=direct.search, manage_agent=False)
@@ -1288,6 +1332,15 @@ class LiveRunner:
                 maps = self.attach_maps(dispatch.pop('google_maps'), inventory_context)
                 maps_scheduler = inventory_context.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix='maps-control'))
                 self.collector.max_concurrency = lanes + maps.lanes
+            if lanes > 1:
+                from .middle_direct import CollectorLeaseCapacity
+
+                capacity = CollectorLeaseCapacity(self.store.base, self.collector, lanes,
+                                                  {queue.platform for queue in dispatch.values()})
+                for runner in runners.values():
+                    runner.lease_capacity = capacity
+                for queue in dispatch.values():
+                    queue.lease_capacity = capacity
             direct_sources = cycle(dispatch)
             if self.source == 'google_web' and getattr(self, 'live_enabled', True):
                 inventory_context.enter_context(self.realtime_precollection())
@@ -1354,9 +1407,11 @@ class LiveRunner:
                         if not registered:
                             self.collector.register()
                             registered = True
-                        load = len(collecting) + int(direct_dispatch is not None) if lanes > 1 else int(bool(website_platforms))
+                        load = self.lease_capacity.load() if lanes > 1 else int(bool(website_platforms))
                         if maps is not None:
-                            load += len(maps.jobs) + len(maps.direct_jobs)
+                            from .maps_worker import active_maps_load
+
+                            load += active_maps_load(self.store.base)
                         self.collector.heartbeat(load)
                         next_heartbeat = time.monotonic() + 15
                     except Exception as exc:

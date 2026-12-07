@@ -103,6 +103,7 @@ def test_enabled_registration_and_claim_share_the_existing_google_platform(enabl
                 required_capabilities=['assets', 'condition:other'],
                 payload={key: value for key, value in request.items() if key not in ('source_platforms', 'dataset_id', 'deadline_seconds')})
     task['payload']['live_query_id'] = 'lq_test'
+    task['payload']['deadline_at'] = '2099-12-07T00:00:00Z'
     assert task_spec(task, config, source='google_images')['sources'] == ['google_images']
     with pytest.raises(ValueError):
         task_spec(task, config, source='google_web')

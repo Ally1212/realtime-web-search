@@ -198,7 +198,7 @@ def test_direct_wait_preserves_task_and_pulses_lease_without_searching():
     runner.platform = 'google_search'
     runner.pulse, runner.save = Mock(), Mock()
     runner.collect = Mock(side_effect=WebRateWait(1300))
-    state = {'task': {'id': 'ctask_web'}}
+    state = {'task': {'id': 'ctask_web', 'payload': {'deadline_at': '1970-01-01T00:30:00Z'}}}
     with patch('realtime.middle_direct.time.time', return_value=1100):
         runner.advance(state)
         runner.advance(state)

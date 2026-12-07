@@ -13,6 +13,8 @@ class MapsCollector:
                  supported_task_types=('live_query',), manage_agent=True):
         self.base_url = WhaleReadbackClient(base_url, collector_key).base_url
         self._key = collector_key
+        from .middle_ingest_guard import IngestGuard
+        self._ingest_guard = IngestGuard()
         self.agent_id = agent_id
         self._session = session
         self._sessions = threading.local()
@@ -31,7 +33,7 @@ class MapsCollector:
             self._sessions.session = requests.Session()
         return self._sessions.session
 
-    def post(self, path, payload, *, realtime=False, ingest_class=None):
+    def post(self, path, payload, *, realtime=False, ingest_class=None, before_submit=None):
         if not path.startswith('/v1/') or '..' in path or '?' in path:
             raise ProductError('invalid_parameter', '中台采集接口路径无效')
         headers = {'Authorization': 'Bearer ' + self._key, 'Accept': 'application/json'}
@@ -39,6 +41,10 @@ class MapsCollector:
             raise ValueError('Unsupported Maps ingest class')
         if realtime or ingest_class is not None:
             headers['X-Ingest-Class'] = 'realtime' if realtime else ingest_class
+        if path == '/v1/documents/bulk':
+            self.preflight_ingest(payload, ingest_class='realtime' if realtime else ingest_class or 'normal')
+            if before_submit is not None:
+                before_submit()
         try:
             response = self.session.post(self.base_url + path, json=payload, headers=headers,
                                          timeout=20, allow_redirects=False)
@@ -74,6 +80,11 @@ class MapsCollector:
         if not isinstance(data, (dict, list)):
             raise ProductError('middle_invalid_response', '中台采集响应无效', 503)
         return data
+
+    def preflight_ingest(self, messages, *, ingest_class):
+        from .middle_ingest_guard import IngestGuard
+        guard = self.__dict__.setdefault('_ingest_guard', IngestGuard())
+        guard.check(self.session, self.base_url, self._key, messages, ingest_class)
 
     def register(self):
         if not self.manage_agent:
@@ -120,15 +131,15 @@ class MapsCollector:
             load = self.load()
         return self.post('/v1/collectors/heartbeat', dict(agent_id=self.agent_id, current_load=load))
 
-    def upload_realtime(self, messages):
-        data = self.post('/v1/documents/bulk', messages, realtime=True)
+    def upload_realtime(self, messages, *, before_submit=None):
+        data = self.post('/v1/documents/bulk', messages, realtime=True, before_submit=before_submit)
         if not isinstance(data, list) or len(data) != len(messages):
             raise ProductError('middle_invalid_response', '地图入库接收回执不完整', 503)
         # Bulk acceptance is not persistence. The phase runner polls receipts.
         return data
 
 
-def persist_places(collector, messages):
+def persist_places(collector, messages, *, allow_submit=True, before_submit=None):
     """Submit unknown events in bounded batches and return only fixed receipts."""
     if not messages:
         return []
@@ -150,8 +161,8 @@ def persist_places(collector, messages):
             break
         batch.append(message)
         size += length
-    if batch:
-        collector.upload_realtime(batch)
+    if batch and allow_submit:
+        collector.upload_realtime(batch, before_submit=before_submit)
     if any(r['status'] not in ('accepted', 'duplicate') for r in receipts):
         return None
     if (any(not r.get('document_id') or not r.get('version_id') for r in receipts)

@@ -28,6 +28,90 @@ def result():
 
 
 class MapsTests(unittest.TestCase):
+    def test_limited_view_binary_is_pinned_to_review_mode(self):
+        from tempfile import TemporaryDirectory
+        from realtime import maps_provider
+
+        with TemporaryDirectory() as folder:
+            binary = Path(folder) / 'scraper'
+            binary.write_bytes(b'limited-view-guard')
+            with patch.object(maps_provider, 'LIMITED_VIEW_REVIEW_BINARY_SHA256',
+                              sha256(b'limited-view-guard').hexdigest()):
+                maps_provider._verify_binary(binary, reviews=True)
+                with self.assertRaises(ProductError) as ordinary_error:
+                    maps_provider._verify_binary(binary, reviews=False)
+                self.assertEqual(ordinary_error.exception.code, 'maps_binary_mismatch')
+                binary.write_bytes(b'changed')
+                with self.assertRaises(ProductError) as changed_error:
+                    maps_provider._verify_binary(binary, reviews=True)
+                self.assertEqual(changed_error.exception.code, 'maps_binary_mismatch')
+
+    def test_limited_source_notice_never_confirms_full_place_coverage(self):
+        from tempfile import TemporaryDirectory
+        from realtime import maps_provider
+
+        seed = 'limited-map-seed'
+        raw = [dict(input_id=seed, title=f'Cafe {index}', data_id=f'place-{index}',
+                    latitude=1.29027, longitude=103.851959) for index in range(2)]
+        for marker, verified in ((f'{seed} 2', True), (f'{seed} 3', True),
+                                 ('other-seed 2', False), (f'{seed} unknown', False),
+                                 (f'{seed} 1', False), (f'{seed} 501', False), ('', False)):
+            def provider(arguments, *, stdout, **kwargs):
+                Path(arguments[arguments.index('-results') + 1]).write_text(json.dumps(raw) + '\n')
+                stdout.write(b'{"status":"success"}\n')
+                stdout.write(f'SEARCHFLOW_MAPS_COVERAGE_V1 {seed} feed_end 2\n'.encode())
+                stdout.write(f'SEARCHFLOW_MAPS_LIMITED_VIEW_V1 {marker}\n'.encode())
+                return Mock(wait=Mock(return_value=0))
+
+            with self.subTest(marker=marker), TemporaryDirectory() as folder:
+                binary = Path(folder) / 'scraper'
+                binary.write_bytes(b'fixture')
+                settings = dict(enabled=True, binary=str(binary), review_binary=str(binary))
+                with patch.object(maps_provider, 'config', return_value=settings), \
+                        patch.object(maps_provider, 'REVIEW_BINARY_SHA256', sha256(b'fixture').hexdigest()), \
+                        patch.object(maps_provider.subprocess, 'Popen', side_effect=provider):
+                    result = maps_provider.search_reviews(parameters(dict(query='coffee', city='Singapore')))
+                self.assertEqual(len(result['places']), 2)
+                self.assertFalse(result['coverage']['coverage_complete'])
+                self.assertNotIn('coverage_basis', result['coverage'])
+                self.assertIs(result['coverage'].get('provider_limited_view'), True if verified else None)
+                self.assertEqual(result['coverage']['coverage_status'],
+                                 'provider_limited_view' if verified else 'not_independently_verified')
+
+    def test_review_default_does_not_discard_places_already_returned_by_browser(self):
+        from tempfile import TemporaryDirectory
+        from realtime import maps_provider
+
+        seed = 'bounded-review-seed'
+        raw = [dict(input_id=seed, title=f'Cafe {index}', data_id=f'place-{index}',
+                    latitude=1.29027, longitude=103.851959) for index in range(36)]
+        for include_reviews, explicit_limit, expected_count in ((True, None, 36), (True, 21, 21), (False, None, 21)):
+            def provider(args, *, stdout, **kwargs):
+                Path(args[args.index('-results') + 1]).write_text(json.dumps(raw) + '\n')
+                stdout.write(b'{"status":"success"}\n')
+                stdout.write(f'SEARCHFLOW_MAPS_COVERAGE_V1 {seed} feed_end 36\n'.encode())
+                return Mock(wait=Mock(return_value=0))
+
+            with self.subTest(include_reviews=include_reviews, explicit_limit=explicit_limit), TemporaryDirectory() as folder:
+                binary = Path(folder) / 'scraper'
+                binary.write_bytes(b'fixture')
+                inputs = dict(query='coffee', city='Singapore')
+                if explicit_limit is not None:
+                    inputs['max_places'] = explicit_limit
+                settings = dict(enabled=True, binary=str(binary), review_binary=str(binary))
+                with patch.object(maps_provider, 'config', return_value=settings), \
+                        patch.object(maps_provider, 'BINARY_SHA256', sha256(b'fixture').hexdigest()), \
+                        patch.object(maps_provider, 'REVIEW_BINARY_SHA256', sha256(b'fixture').hexdigest()), \
+                        patch.object(maps_provider.subprocess, 'Popen', side_effect=provider) as start:
+                    result = (maps_provider.search_reviews(parameters(inputs)) if include_reviews
+                              else maps_provider.search(parameters(inputs)))
+                self.assertEqual(len(result['places']), expected_count)
+                self.assertEqual(result['coverage']['truncated'], expected_count < len(raw))
+                self.assertEqual(result['coverage']['coverage_complete'], include_reviews and expected_count == len(raw))
+                if include_reviews and explicit_limit is None:
+                    arguments = start.call_args.args[0]
+                    self.assertEqual(arguments[arguments.index('-depth') + 1], '4')
+
     def test_accepts_new_review_binary_only_in_review_mode(self):
         from tempfile import TemporaryDirectory
         from realtime import maps_provider
@@ -84,6 +168,28 @@ class MapsTests(unittest.TestCase):
                  patch.object(maps_provider.subprocess, 'Popen', side_effect=provider):
                 self.assertEqual(len(maps_provider.search_reviews(params)['places']), 1)
             self.assertEqual(list((installed / 'ms-playwright/.links').iterdir()), [])
+
+    def test_review_runtime_requires_an_executable_cached_driver(self):
+        from tempfile import TemporaryDirectory
+        from realtime import maps_provider
+
+        with TemporaryDirectory() as folder:
+            cache = Path(folder)
+            scraper = cache / 'scraper'
+            scraper.write_bytes(b'fixture')
+            scraper.chmod(0o755)
+            driver = cache / 'ms-playwright-go/1.61.1'
+            (driver / 'package').mkdir(parents=True)
+            (driver / 'package/cli.js').write_text('')
+            (driver / 'node').write_text('')
+            (cache / 'ms-playwright/chromium-1228').mkdir(parents=True)
+            settings = dict(review_binary=str(scraper), review_browser_cache=folder)
+            with patch.object(maps_provider, 'REVIEW_BINARY_SHA256', sha256(b'fixture').hexdigest()):
+                with self.assertRaises(ProductError) as unavailable:
+                    maps_provider.check_review_runtime(settings)
+                self.assertEqual(unavailable.exception.code, 'maps_review_driver_unavailable')
+                (driver / 'node').chmod(0o755)
+                maps_provider.check_review_runtime(settings)
 
     def test_review_scan_requires_seed_bound_exhaustion_and_all_place_outputs(self):
         from tempfile import TemporaryDirectory
@@ -161,6 +267,34 @@ class MapsTests(unittest.TestCase):
                         self.assertEqual(len(maps_provider.search_reviews(params)['places']), 1)
                     self.assertIn('-extra-reviews', start.call_args.args[0])
                     self.assertNotIn('-fast-mode', start.call_args.args[0])
+
+    def test_approved_review_scraper_timeout_returns_only_complete_places_as_unconfirmed(self):
+        import subprocess
+        from tempfile import TemporaryDirectory
+        from realtime import maps_provider
+
+        params = parameters(dict(query='coffee', city='Singapore'))
+        seed = '74042aae-d6d0-4440-8b52-bc76b652794c'
+        place = dict(input_id=seed, title='Cafe', data_id='place-one', latitude=1.29027, longitude=103.851959)
+
+        def provider(args, *, stdout, **kwargs):
+            Path(args[args.index('-results') + 1]).write_text(json.dumps(place) + '\n{"interrupted"')
+            stdout.write(b'{"status":"success"}\n')
+            stdout.write(f'SEARCHFLOW_MAPS_COVERAGE_V1 {seed} single_place 1\n'.encode())
+            return Mock(pid=234, wait=Mock(side_effect=[subprocess.TimeoutExpired(args, 360), -9]))
+
+        with TemporaryDirectory() as folder:
+            binary = Path(folder) / 'scraper'
+            binary.write_bytes(b'fixture')
+            with patch.object(maps_provider, 'config', return_value={'enabled': True, 'review_binary': str(binary)}), \
+                    patch.object(maps_provider, 'REVIEW_BINARY_SHA256', sha256(b'fixture').hexdigest()), \
+                    patch.object(maps_provider.subprocess, 'Popen', side_effect=provider), \
+                    patch.object(maps_provider.os, 'killpg'):
+                result = maps_provider.search_reviews(params, keep_partial=True)
+        self.assertEqual([row['data_id'] for row in result['places']], ['place-one'])
+        self.assertTrue(result['coverage']['provider_timed_out'])
+        self.assertFalse(result['coverage']['coverage_complete'])
+        self.assertNotIn('coverage_basis', result['coverage'])
 
     def test_browser_scan_keeps_in_radius_places_when_upstream_returns_outside_rows(self):
         self.check_browser_result(partial_timeout=False)

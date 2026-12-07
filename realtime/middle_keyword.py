@@ -30,10 +30,12 @@ TIMESTAMP = re.compile(r'([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})
 
 
 class KeywordTaskError(ValueError):
-    def __init__(self, code, *, retry=False, http_status=None):
+    def __init__(self, code, *, retry=False, http_status=None, retry_after=None, partial_feed=None):
         super().__init__(code)
         self.retry = retry
         self.http_status = http_status
+        self.retry_after = retry_after
+        self.partial_feed = partial_feed
 
 
 class KeywordTaskDeferred(RuntimeError):
@@ -180,7 +182,8 @@ def read_news(session, term, locale, *, window=None):
             status = response.status_code
             if status != 200:
                 raise KeywordTaskError('google_news_rate_limited' if status == 429 else 'google_news_http_error',
-                                       retry=status in (408, 429) or 500 <= status < 600, http_status=status)
+                                       retry=status in (408, 429) or 500 <= status < 600, http_status=status,
+                                       retry_after=response.headers.get('Retry-After'))
             data = bytearray()
             for chunk in response.iter_content(65_536):
                 data.extend(chunk)
@@ -193,7 +196,7 @@ def read_news(session, term, locale, *, window=None):
     except (ValueError, SyntaxError):
         raise KeywordTaskError('google_news_feed_invalid', retry=True) from None
     if feed['feed_item_count'] >= FEED_LIMIT:
-        raise KeywordTaskError('google_news_feed_may_be_truncated', retry=True)
+        raise KeywordTaskError('google_news_feed_may_be_truncated', retry=True, partial_feed=feed)
     return feed
 
 
@@ -210,6 +213,9 @@ def scan(task, fetch, pulse, consumed, *, unverified=None):
             except (ValueError, OverflowError):
                 in_window = True
             if in_window:
+                if unverified is not None:
+                    unverified.append('item_unusable')
+                    continue
                 raise KeywordTaskError(task.platform + '_item_unusable', retry=True)
         for item in feed['news_results']:
             try:
@@ -263,9 +269,7 @@ def build_message(item, task, dataset, agent_id, seen_at=None):
                 'publication_basis', 'page', 'observed_url', 'target_url', 'resolution_status',
                 'position', 'rank_absolute') if item.get(key)}
     record_prefix = 'news-keyword' if task.platform == PLATFORM else task.platform + '-keyword'
-    record_key = f'{record_prefix}:{identity}'
-    if dataset != VALIDATION_DATASET:
-        record_key = f'{record_prefix}:{dataset}:{identity}'
+    record_key = f'{record_prefix}:observation-2:{canonical_hash([dataset, task.task_id, identity])}'
     source_name = SOURCE_NAME if task.platform == PLATFORM else 'searchflow.' + task.platform + '.keyword'
     discovered_at = observed
     if task.link_discovery:
@@ -283,7 +287,7 @@ def build_message(item, task, dataset, agent_id, seen_at=None):
             first_observed_at=discovered_at, time_basis='first_observed_at',
             published_at=None, publication_time_status='unknown')
         source_name = 'searchflow.google_search.link_discovery'
-        record_key = f'web-link-discovery:{dataset}:{task.scope}:{identity}'
+        record_key = f'web-link-discovery:observation-2:{canonical_hash([dataset, task.task_id, task.scope, identity])}'
     source = dict(source_platform=task.platform, source_name=source_name,
                   source_record_key=record_key,
                   payload_hash='sha256:' + canonical_hash([content, metadata]),

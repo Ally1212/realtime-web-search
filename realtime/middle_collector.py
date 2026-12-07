@@ -1,7 +1,54 @@
 """Translate the Consumer live-query contract into a bounded SERP task payload."""
 
+from datetime import datetime
+import re
+import time
+
 from .product import ProductError
 from .image_collection_config import image_max_items
+
+DEADLINE_ERRORS = ('deadline_missing', 'deadline_invalid', 'deadline_exceeded')
+PERSISTENCE_GRACE_SECONDS = 120
+
+
+def live_deadline(payload):
+    if not isinstance(payload, dict) or 'deadline_at' not in payload:
+        raise ProductError('deadline_missing', '中台实时任务缺少截止时间', 400)
+    value = payload['deadline_at']
+    if not isinstance(value, str) or not re.fullmatch(
+            r'[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}'
+            r'(?:\.[0-9]{1,9})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])', value):
+        raise ProductError('deadline_invalid', '中台任务截止时间必须为带时区的 RFC3339 时间', 400)
+    try:
+        return datetime.fromisoformat(value.replace('Z', '+00:00'))
+    except ValueError:
+        raise ProductError('deadline_invalid', '中台任务截止时间无效', 400) from None
+
+
+def collection_deadline(payload, *, clock=None):
+    deadline = live_deadline(payload)
+    if deadline.timestamp() <= (time.time() if clock is None else clock):
+        raise ProductError('deadline_exceeded', '中台实时任务已超过截止时间', 504)
+    return deadline
+
+
+def delivery_deadline(state, *, clock=None):
+    current = time.time() if clock is None else clock
+    deadline = live_deadline(state['task'].get('payload')).timestamp()
+    submitted = state.get('ingest_started_at')
+    limit = deadline
+    if isinstance(submitted, (int, float)) and submitted < deadline:
+        limit = min(state.get('persistence_deadline_at', deadline), deadline + PERSISTENCE_GRACE_SECONDS)
+    if current >= limit:
+        raise ProductError('deadline_exceeded', '中台实时任务已超过截止时间或有限回执收尾时间', 504)
+    return deadline
+
+
+def mark_live_submission(state, *, clock=None):
+    current = time.time() if clock is None else clock
+    deadline = collection_deadline(state['task']['payload'], clock=current).timestamp()
+    state.setdefault('ingest_started_at', current)
+    state.setdefault('persistence_deadline_at', deadline + PERSISTENCE_GRACE_SECONDS)
 
 
 def image_conditions():
@@ -18,9 +65,10 @@ def live_payload(payload, *, source='google_web'):
     if source not in ('google_web', 'google_news', 'google_trends', 'google_images'):
         raise ValueError('此来源缺少中台实时采集契约')
     allowed = {'query', 'region', 'language', 'max_items', 'live_query_id',
-               'resource_kind', 'url', 'external_id', 'conditions'}
+               'resource_kind', 'url', 'external_id', 'conditions', 'deadline_at'}
     if not isinstance(payload, dict) or set(payload) - allowed:
         raise ValueError('未支持的中台实时查询参数')
+    live_deadline(payload)
     conditions = payload.get('conditions')
     if conditions is None:
         conditions = []

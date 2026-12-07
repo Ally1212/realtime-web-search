@@ -18,6 +18,7 @@ class MapsCollectorTests(unittest.TestCase):
         self.assertEqual(session.post.call_args.kwargs['json']['supported_task_types'],
                          ['live_query', 'keyword_search'])
         self.assertEqual(client.agent_id, 'same-maps-agent')
+        client.preflight_ingest = Mock()
         client.post('/v1/documents/bulk', [], ingest_class='normal')
         self.assertEqual(session.post.call_args.kwargs['headers']['X-Ingest-Class'], 'normal')
 
@@ -49,6 +50,7 @@ class MapsCollectorTests(unittest.TestCase):
         client.heartbeat(1)
         self.assertEqual(session.post.call_args.kwargs['json']['current_load'], 70)
         session.post.return_value.json.return_value = [{'status': 'queued'}]
+        client.preflight_ingest = Mock()
         client.upload_realtime([{'event': 'stable'}])
         self.assertEqual(session.post.call_args.kwargs['headers']['X-Ingest-Class'], 'realtime')
         self.assertFalse(session.post.call_args.kwargs['allow_redirects'])
@@ -57,6 +59,7 @@ class MapsCollectorTests(unittest.TestCase):
         session = Mock()
         session.post.side_effect = requests.Timeout('private-key')
         client = MapsCollector('https://middle.test', 'private-key', session=session)
+        client.preflight_ingest = Mock()
         with self.assertRaises(ProductError) as caught:
             client.upload_realtime([{}])
         session.post.assert_called_once()
@@ -66,6 +69,7 @@ class MapsCollectorTests(unittest.TestCase):
         session = Mock()
         session.post.return_value = Mock(status_code=429, headers={'Retry-After': '45'})
         client = MapsCollector('https://middle.test', 'private-key', session=session)
+        client.preflight_ingest = Mock()
         with self.assertRaises(ProductError) as caught:
             client.upload_realtime([{}])
         self.assertEqual(caught.exception.retry_after, 45)

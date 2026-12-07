@@ -341,7 +341,7 @@ class ProxyPool:
         self._mtime: dict[str, float] = {}
         self._expires_at: dict[str, float] = {}
         self._last_used: dict[str, float] = {}
-        self._successful: set[tuple[str, str]] = set()
+        self._successful: dict[tuple[str, str], float] = {}
         self._lock = threading.Lock()
 
     def google_identity(self, key: str) -> tuple[str, list[str]]:
@@ -363,14 +363,23 @@ class ProxyPool:
             _, records = self.cache.load(profile)
             aliases.update(record.key for record in records
                            if record.host.strip('[]').lower().rstrip('.') == host)
-        return (hashlib.sha256((prefix + 'google-host:' + host).encode()).hexdigest(),
+        return (self._google_host_ref(prefix, host),
                 sorted(hashlib.sha256((prefix + alias).encode()).hexdigest() for alias in aliases))
+
+    @staticmethod
+    def _google_host_ref(prefix: str, host: str) -> str:
+        return hashlib.sha256((prefix + 'google-host:' + host.strip('[]').lower().rstrip('.')).encode()).hexdigest()
 
     def _cooldown_until(self, record: ProxyRecord, domain: str) -> float:
         host = record.host.strip('[]').lower().rstrip('.')
         return max(self._cooldown.get((record.key, domain), 0),
                    self._cooldown.get((record.key, '*'), 0),
                    self._cooldown.get(('google-host:' + host, domain), 0))
+
+    def google_retry_candidates(self, profile: str) -> dict[str, str]:
+        with self._lock:
+            return {record.key: self._google_host_ref('openserp:', record.host)
+                    for record in self._reload(profile) if record.protocol in {'http', 'socks5'}}
 
     def _reload(self, profile: str) -> list[ProxyRecord]:
         path = self.cache.path(profile)
@@ -438,7 +447,7 @@ class ProxyPool:
             if full_pool:
                 # Cycle through the complete healthy pool; randomize only ties
                 # so concurrent crawler processes do not all start on one IP.
-                proven = [item for item in eligible if (item.key, domain) in self._successful]
+                proven = [item for item in eligible if self._successful.get((item.key, domain), 0) > now]
                 candidates = proven or eligible
                 oldest = min(self._last_used.get(item.key, 0) for item in candidates)
                 top = [item for item in candidates if self._last_used.get(item.key, 0) == oldest]
@@ -468,6 +477,7 @@ class ProxyPool:
 
     def next_available_seconds(
         self, profile: str, domain: str, *, protocols: frozenset[str] | None = None,
+        eligible_keys: set[str] | None = None,
     ) -> float:
         """Return the local wait until a compatible endpoint can be retried."""
         if profile == "direct":
@@ -478,13 +488,14 @@ class ProxyPool:
                 max(0.0, self._cooldown_until(record, domain) - now)
                 for record in self._reload(profile)
                 if protocols is None or record.protocol in protocols
+                if eligible_keys is None or record.key in eligible_keys
             ]
         return min(waits) if waits else 300.0
 
-    def mark_success(self, key: str, domain: str) -> None:
+    def mark_success(self, key: str, domain: str, *, valid_for: float = 3600) -> None:
         """Prefer an endpoint after a contract-valid search response."""
         with self._lock:
-            self._successful.add((key, domain))
+            self._successful[(key, domain)] = time.monotonic() + max(0, valid_for)
 
     def openserp_proxy_url(self, profile: str, key: str) -> str | None:
         """Return the credential-free relay URL for one authenticated HTTP/SOCKS exit."""
@@ -501,7 +512,7 @@ class ProxyPool:
         with self._lock:
             until = time.monotonic() + max(0.0, seconds)
             self._cooldown[(key, domain)] = max(self._cooldown.get((key, domain), 0), until)
-            self._successful.discard((key, domain))
+            self._successful.pop((key, domain), None)
             if domain == 'google.com' or domain.endswith('.google.com'):
                 host = key.rsplit(':', 1)[0].strip('[]').lower().rstrip('.')
                 group = ('google-host:' + host, domain)

@@ -34,7 +34,7 @@ class MapsPhasesTests(unittest.TestCase):
                        source_name='searchflow.maps.query', source_record_key='maps-query:job',
                        status='accepted', document_id='doc', version_id='ver')
         state = dict(middle_query_id='lq', platform_task_ids=['task'], task={}, message=message)
-        state['task'] = {'id': 'task'}
+        state['task'] = {'id': 'task', 'payload': {'deadline_at': '2099-12-07T00:00:00Z'}}
         middle.status_for_request.return_value = dict(platform_status='collecting')
         collector.post.return_value = dict(receipts=[receipt])
         return runtime, job, state, receipt
@@ -53,7 +53,7 @@ class MapsPhasesTests(unittest.TestCase):
         state.update(middle_query_id='lq_test', platform_task_ids=['ctask_test'])
         request = maps_request(job['parameters'])
         state['task'] = dict(id='ctask_test', task_type='live_query', dataset_id='google_maps_raw',
-                             source_platform='google_maps', payload=dict(live_query_id='lq_test', **request))
+                             source_platform='google_maps', payload=dict(live_query_id='lq_test', deadline_at='2099-12-07T00:00:00Z', **request))
         raw = [dict(title=f'Cafe {i}', data_id=f'id:{i}', latitude=47.6+i*.00001, longitude=-122.3)
                for i in range(count)]
         places = normalize(raw, job['parameters'])
@@ -68,7 +68,8 @@ class MapsPhasesTests(unittest.TestCase):
             nonlocal restart_state
             restart_state = deepcopy(new_state)
 
-        def upload(messages):
+        def upload(messages, *, before_submit):
+            before_submit()
             self.assertLessEqual(len(messages), 25)
             self.assertEqual(len(restart_state['messages']), count)
             for message in messages:

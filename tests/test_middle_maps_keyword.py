@@ -23,6 +23,108 @@ def observation():
 
 
 class MapsKeywordTests(unittest.TestCase):
+    def test_multi_term_task_keeps_verified_reviews_when_another_term_fails(self):
+        from realtime.product import ProductError
+
+        def search(parameters, **kwargs):
+            if parameters['query'] != 'fixtures':
+                raise ProductError('maps_upstream_failed', 'upstream failure', 502)
+            return observation()
+
+        for terms, expected in (
+            (['fixtures', 'unavailable'], 1), (['unavailable', 'fixtures'], 1),
+            (['unavailable', 'also-unavailable'], 0),
+        ):
+            incoming = maps_task()
+            incoming['payload'].update(keyword=terms[0], keywords=terms[1:])
+            provider = Fixture([incoming])
+            provider.platform = 'google_maps'
+
+            with self.subTest(terms=terms), runtime(provider) as (runner, _, __):
+                runner.fetch = SourceScanner('google_maps', Mock())
+                with patch('realtime.maps_provider.search_reviews', side_effect=search) as upstream:
+                    runner.tick()
+                self.assertEqual([call.args[0]['query'] for call in upstream.call_args_list], terms)
+                self.assertEqual(len(provider.submissions), expected)
+                self.assertNotIn('checkpoint', runner.journal.get(incoming['id']))
+                self.assertEqual(provider.completed, {})
+                failure = provider.failures[incoming['id']]
+                self.assertEqual(failure['message'], 'maps_upstream_failed')
+                self.assertTrue(failure['retry'])
+                self.assertEqual(failure['result']['partial'], bool(expected))
+                self.assertEqual(failure['result']['ingested_count'], expected)
+                coverage = failure['result']['maps_review_coverage']
+                self.assertEqual(set(coverage), set(terms))
+                self.assertEqual(coverage['unavailable']['error'], 'maps_upstream_failed')
+                if expected:
+                    self.assertTrue(coverage['fixtures']['coverage']['coverage_complete'])
+
+    def test_partial_retry_keeps_selected_review_at_limit_then_continues(self):
+        from realtime.product import ProductError
+
+        incoming = maps_task()
+        incoming['payload'].update(keywords=['second'], max_items=1)
+        provider = Fixture([incoming])
+        provider.platform = 'google_maps'
+        initial = observation()
+        earlier = observation()
+        earlier_review = earlier['places'][0]['source_fields']['user_reviews'][0]
+        earlier_review.update(review_id='earlier-review', published_at='2026-11-30T05:37:44Z',
+                              Description='Earlier review')
+        unavailable = ProductError('maps_upstream_failed', 'upstream failure', 502)
+
+        with runtime(provider) as (runner, _, __):
+            runner.fetch = SourceScanner('google_maps', Mock())
+            with patch('realtime.maps_provider.search_reviews',
+                       side_effect=[initial, unavailable, earlier, unavailable, earlier, earlier]):
+                for _ in range(2):
+                    runner.tick()
+                    state = runner.journal.get(incoming['id'])
+                    self.assertNotIn('checkpoint', state)
+                    self.assertIn(state['rows'][0]['identity'],
+                                  [item['identity'] for item in state['maps_partial_items']])
+                    self.assertEqual(len(provider.submissions), 1)
+                    provider.tasks.append(incoming)
+                runner.tick()
+            self.assertEqual(len(provider.submissions), 1)
+            self.assertEqual(provider.submissions[0]['content']['body_text'], 'Actual review')
+            state = runner.journal.get(incoming['id'])
+            self.assertEqual([item['snippet'] for item in state['pending_items']], ['Earlier review'])
+        completion = provider.completed[incoming['id']]
+        self.assertEqual(completion['ingested_count'], 1)
+        self.assertEqual(completion['checkpoint']['high_watermark'], incoming['payload']['since'])
+        self.assertTrue(completion['checkpoint']['cursor'])
+        self.assertFalse(completion['result']['partial'])
+
+    def test_partial_retry_retains_unselected_reviews_until_confirmed_continuation(self):
+        incoming = maps_task()
+        incoming['payload']['max_items'] = 1
+        provider = Fixture([incoming])
+        provider.platform = 'google_maps'
+        partial = observation()
+        partial['coverage'].update(provider_timed_out=True, coverage_complete=False)
+        partial['places'][0]['source_fields']['user_reviews'].append(dict(
+            review_id='retained-review', published_at='2026-11-30T05:37:46Z', Description='Retained review'))
+        with runtime(provider) as (runner, _, __):
+            runner.fetch = SourceScanner('google_maps', Mock())
+            with patch('realtime.maps_provider.search_reviews', side_effect=[partial, observation(), observation()]):
+                runner.tick()
+                provider.tasks.append(incoming)
+                runner.tick()
+                state = runner.journal.get(incoming['id'])
+                self.assertEqual([item['snippet'] for item in state['pending_items']], ['Retained review'])
+                self.assertEqual(len(provider.submissions), 1)
+                continuation = copy.deepcopy(incoming)
+                continuation['id'] = 'maps-retained-continuation'
+                continuation['payload'].update(since=state['checkpoint']['high_watermark'],
+                                               cursor=state['checkpoint']['cursor'])
+                provider.tasks.append(continuation)
+                runner.tick()
+        self.assertEqual(len(provider.submissions), 2)
+        self.assertEqual(provider.submissions[1]['content']['body_text'], 'Retained review')
+        self.assertEqual(provider.completed[continuation['id']]['checkpoint']['high_watermark'],
+                         incoming['payload']['until'])
+
     def test_customer_subscription_options_preserve_maps_scope(self):
         legacy = maps_task(radius_m=250, max_places=5)
         customer = copy.deepcopy(legacy)
@@ -163,7 +265,7 @@ class MapsKeywordTests(unittest.TestCase):
         save = Mock()
         with patch('realtime.maps_provider.search_reviews', return_value=observation()) as provider:
             found = SourceScanner('google_maps', Mock()).scan(spec, lambda: None, set(), state, save)
-        provider.assert_called_once_with(dict(spec.source_options, query='fixtures'))
+        provider.assert_called_once_with(dict(spec.source_options, query='fixtures'), keep_partial=True)
         self.assertEqual(len(found), 1)
         self.assertEqual(state['maps_coverage']['fixtures']['places'][0]['primary_count'], 2)
         self.assertNotIn('user_reviews', str(state))
@@ -175,6 +277,7 @@ class MapsKeywordTests(unittest.TestCase):
             platform.platform = 'google_maps'
             result = observation()
             result['coverage']['coverage_complete'] = complete
+            result['coverage']['truncated'] = not complete
             with self.subTest(complete=complete), runtime(platform) as (runner, _, __):
                 runner.fetch = SourceScanner('google_maps', Mock())
                 with patch('realtime.maps_provider.search_reviews', return_value=result):
@@ -203,9 +306,198 @@ class MapsKeywordTests(unittest.TestCase):
                     self.assertNotIn('body', platform.submissions[-1]['provided_capabilities'])
                 else:
                     self.assertEqual(platform.completed, {})
-                    self.assertEqual(platform.submissions, [])
-                    self.assertEqual(platform.failures['maps-reviews']['message'], 'google_maps_places_unconfirmed')
-                    proof = platform.failures['maps-reviews']['result']['maps_review_coverage']['fixtures']
+                    self.assertEqual(len(platform.submissions), 1)
+                    self.assertEqual(platform.submissions[0]['content']['body_text'], 'Actual review')
+                    self.assertNotIn('checkpoint', runner.journal.get('maps-reviews'))
+                    failure = platform.failures['maps-reviews']
+                    self.assertEqual(failure['message'], 'google_maps_places_unconfirmed')
+                    self.assertTrue(failure['retry'])
+                    self.assertTrue(failure['result']['partial'])
+                    self.assertEqual(failure['result']['ingested_count'], 1)
+                    self.assertEqual(len(failure['result']['document_versions']), 1)
+                    proof = failure['result']['maps_review_coverage']['fixtures']
                     self.assertFalse(proof['coverage']['coverage_complete'])
+                    self.assertTrue(proof['coverage']['truncated'])
                     self.assertEqual(proof['places'][0]['primary_count'], 2)
                     self.assertNotIn('user_reviews', str(proof))
+
+    def test_timeout_delivers_only_verified_reviews_and_never_advances_checkpoint(self):
+        incoming = maps_task()
+        provider = Fixture([incoming])
+        provider.platform = 'google_maps'
+        result = observation()
+        result['coverage'].update(provider_timed_out=True, coverage_complete=False)
+        raw = result['places'][0]['source_fields']
+        raw['review_count'] = 22
+        raw['user_reviews'].extend([
+            dict(review_id='undated', Description='unknown date'),
+            dict(published_at='2026-11-30T05:37:46Z', Description='no identity'),
+            dict(review_id='conflict', published_at='2026-11-30T05:37:47Z'),
+            dict(review_id='conflict', published_at='2026-11-30T05:37:48Z'),
+        ])
+        empty_retry = dict(coverage=dict(provider_timed_out=True, coverage_complete=False), places=[])
+        with runtime(provider) as (runner, _, __):
+            runner.fetch = SourceScanner('google_maps', Mock())
+            with patch('realtime.maps_provider.search_reviews', side_effect=[result, empty_retry]):
+                runner.tick()
+                provider.tasks.append(incoming)
+                runner.tick()
+            self.assertNotIn('checkpoint', runner.journal.get(incoming['id']))
+        self.assertEqual(provider.completed, {})
+        self.assertEqual(len(provider.submissions), 1)
+        self.assertEqual(provider.submissions[0]['content']['body_text'], 'Actual review')
+        failure = provider.failures[incoming['id']]
+        self.assertEqual(failure['message'], 'maps_timeout')
+        self.assertTrue(failure['retry'])
+        self.assertTrue(failure['result']['partial'])
+        self.assertEqual(failure['result']['ingested_count'], 1)
+        self.assertEqual(len(failure['result']['document_versions']), 1)
+
+    def test_confirmed_place_with_incomplete_review_list_delivers_partial_without_checkpoint(self):
+        incoming = maps_task()
+        provider = Fixture([incoming])
+        provider.platform = 'google_maps'
+        result = observation()
+        result['places'][0]['source_fields']['review_count'] = 22
+        with runtime(provider) as (runner, _, __):
+            runner.fetch = SourceScanner('google_maps', Mock())
+            with patch('realtime.maps_provider.search_reviews', return_value=result):
+                runner.tick()
+            self.assertNotIn('checkpoint', runner.journal.get(incoming['id']))
+        self.assertEqual(provider.completed, {})
+        self.assertEqual(len(provider.submissions), 1)
+        failure = provider.failures[incoming['id']]
+        self.assertEqual(failure['message'], 'google_maps_reviews_unconfirmed')
+        self.assertTrue(failure['result']['partial'])
+        self.assertEqual(failure['result']['ingested_count'], 1)
+
+    def test_bad_place_coverage_keeps_verified_reviews_from_other_places(self):
+        for defect, error, expected in (
+            ('missing_count', 'google_maps_review_count_unknown', 2),
+            ('low_count', 'google_maps_reviews_unconfirmed', 2),
+            ('missing_place_id', 'google_maps_place_identity_unknown', 1),
+        ):
+            with self.subTest(defect=defect):
+                incoming = maps_task()
+                provider = Fixture([incoming])
+                provider.platform = 'google_maps'
+                result = observation()
+                place = copy.deepcopy(result['places'][0])
+                place.update(data_id='place-two', google_maps_uri='https://www.google.com/maps?cid=2')
+                raw = place['source_fields']
+                raw['user_reviews'][0]['Description'] = 'Second place review'
+                if defect == 'missing_count':
+                    del raw['review_count']
+                elif defect == 'low_count':
+                    raw['review_count'] = 1
+                else:
+                    del place['data_id']
+                result['places'].insert(0, place)
+
+                with self.assertRaisesRegex(KeywordTaskError, error):
+                    review_feed(result, 'fixtures')
+                with runtime(provider) as (runner, _, __):
+                    runner.fetch = SourceScanner('google_maps', Mock())
+                    with patch('realtime.maps_provider.search_reviews', return_value=result):
+                        runner.tick()
+                    self.assertNotIn('checkpoint', runner.journal.get(incoming['id']))
+
+                self.assertEqual(provider.completed, {})
+                bodies = {message['content']['body_text'] for message in provider.submissions}
+                self.assertIn('Actual review', bodies)
+                self.assertEqual(len(bodies), expected)
+                failure = provider.failures[incoming['id']]
+                self.assertEqual(failure['message'], error)
+                self.assertTrue(failure['retry'])
+                self.assertTrue(failure['result']['partial'])
+                self.assertEqual(failure['result']['delivery_status'], 'partial')
+                self.assertEqual(failure['result']['ingested_count'], expected)
+                self.assertEqual(len(failure['result']['document_versions']), expected)
+                self.assertEqual(failure['result']['maps_review_coverage']['fixtures']['error'], error)
+
+    def test_bad_review_keeps_verified_peer_without_checkpoint(self):
+        for field, conflict, error in (
+            ('published_at', False, 'google_maps_publication_unknown'),
+            ('review_id', False, 'google_maps_review_identity_unknown'),
+            ('published_at', True, 'google_maps_review_identity_conflict'),
+        ):
+            with self.subTest(field=field, conflict=conflict):
+                incoming = maps_task()
+                provider = Fixture([incoming])
+                provider.platform = 'google_maps'
+                result = observation()
+                raw = result['places'][0]['source_fields']
+                if conflict:
+                    raw['user_reviews_extended'].append(
+                        dict(raw['user_reviews'][1], published_at='2026-11-30T05:37:46Z'))
+                else:
+                    del raw['user_reviews'][1][field]
+
+                with self.assertRaisesRegex(KeywordTaskError, error):
+                    review_feed(result, 'fixtures')
+                with runtime(provider) as (runner, _, __):
+                    runner.fetch = SourceScanner('google_maps', Mock())
+                    with patch('realtime.maps_provider.search_reviews', return_value=result):
+                        runner.tick()
+                    self.assertNotIn('checkpoint', runner.journal.get(incoming['id']))
+
+                self.assertEqual(provider.completed, {})
+                self.assertEqual([message['content']['body_text'] for message in provider.submissions],
+                                 ['Actual review'])
+                failure = provider.failures[incoming['id']]
+                self.assertEqual(failure['message'], error)
+                self.assertTrue(failure['result']['partial'])
+                self.assertEqual(len(failure['result']['document_versions']), 1)
+                self.assertEqual(failure['result']['maps_review_coverage']['fixtures']['error'], error)
+
+    def test_limited_review_collection_with_matching_count_never_confirms_window(self):
+        incoming = maps_task()
+        provider = Fixture([incoming])
+        provider.platform = 'google_maps'
+        result = observation()
+        result['places'][0]['source_fields']['review_collection'] = dict(
+            status='limited', method='browser', reason='limited_view', collected=2, expected=2)
+
+        with runtime(provider) as (runner, _, __):
+            runner.fetch = SourceScanner('google_maps', Mock())
+            with patch('realtime.maps_provider.search_reviews', return_value=result):
+                runner.tick()
+            self.assertNotIn('checkpoint', runner.journal.get(incoming['id']))
+
+        self.assertEqual(provider.completed, {})
+        self.assertEqual(len(provider.submissions), 1)
+        failure = provider.failures[incoming['id']]
+        self.assertEqual(failure['message'], 'google_maps_reviews_unconfirmed')
+        self.assertTrue(failure['result']['partial'])
+        self.assertEqual(len(failure['result']['document_versions']), 1)
+        self.assertEqual(failure['result']['maps_review_coverage']['fixtures']['error'],
+                         'google_maps_reviews_unconfirmed')
+        self.assertEqual(failure['result']['maps_review_coverage']['fixtures']['review_collection_limits'],
+                         [{'place_data_id': result['places'][0]['data_id'], 'status': 'limited',
+                           'reason': 'limited_view'}])
+        with self.assertRaisesRegex(KeywordTaskError, 'google_maps_reviews_unconfirmed'):
+            review_feed(result, 'fixtures')
+        feed = review_feed(result, 'fixtures', keep_partial=True)
+        self.assertEqual(feed['review_collection_limits'], [
+            dict(place_data_id='place-one', status='limited', reason='limited_view'),
+        ])
+
+    def test_confirmed_retry_after_timeout_reuses_receipts_and_advances_checkpoint(self):
+        incoming = maps_task()
+        provider = Fixture([incoming])
+        provider.platform = 'google_maps'
+        partial = observation()
+        partial['coverage'].update(provider_timed_out=True, coverage_complete=False)
+        with runtime(provider) as (runner, _, __):
+            runner.fetch = SourceScanner('google_maps', Mock())
+            with patch('realtime.maps_provider.search_reviews', side_effect=[partial, observation()]):
+                runner.tick()
+                self.assertNotIn('checkpoint', runner.journal.get(incoming['id']))
+                provider.tasks.append(incoming)
+                runner.tick()
+        self.assertEqual(len(provider.submissions), 1)
+        completion = provider.completed[incoming['id']]
+        self.assertEqual(completion['ingested_count'], 1)
+        self.assertEqual(completion['checkpoint']['high_watermark'], incoming['payload']['until'])
+        self.assertFalse(completion['result']['partial'])
+        self.assertTrue(completion['result']['maps_review_coverage']['fixtures']['coverage']['coverage_complete'])

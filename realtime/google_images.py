@@ -68,7 +68,7 @@ def image_result(item, *, page=1, rank=1):
     return public_fields(row)
 
 
-def fetch_page(transport, query, page, proxy_url, proxy_key, *, limit=LIMIT):
+def fetch_page(transport, query, page, proxy_url, proxy_key, *, limit=LIMIT, collection_stop_at=None):
     if not image_collection_enabled():
         raise GoogleBlocked(IMAGE_RETIRED_CODE)
     if page != 1 or type(limit) is not int or not 1 <= limit <= DEFAULT_IMAGE_LIMIT:
@@ -78,10 +78,10 @@ def fetch_page(transport, query, page, proxy_url, proxy_key, *, limit=LIMIT):
     budget = getattr(transport, 'search_budget', None)
     with (budget.call('google_images', 'openserp', transport.search_budget_owner_ref)
           if budget is not None else nullcontext()):
-        return _fetch_page(transport, query, proxy_url, proxy_key, limit=limit)
+        return _fetch_page(transport, query, proxy_url, proxy_key, limit=limit, collection_stop_at=collection_stop_at)
 
 
-def _fetch_page(transport, query, proxy_url, proxy_key, *, limit):
+def _fetch_page(transport, query, proxy_url, proxy_key, *, limit, collection_stop_at=None):
     request_id = str(uuid4())
     params = dict(text=query, limit=limit, start=0,
                   lang='ZH' if transport.language == 'zh' else 'EN',
@@ -97,8 +97,13 @@ def _fetch_page(transport, query, proxy_url, proxy_key, *, limit):
     response, payload, raw = None, None, b''
     endpoint = transport.openserp_url.rstrip('/') + '/google/image'
     try:
+        timeout = min(90, transport.openserp_request_timeout_seconds)
+        if collection_stop_at is not None:
+            timeout = min(timeout, collection_stop_at - time.time())
+            if timeout <= 0:
+                raise GoogleBlocked('search_deadline_exceeded')
         response = session.get(endpoint, params=params, headers=headers,
-                               timeout=min(90, transport.openserp_request_timeout_seconds), allow_redirects=False)
+                               timeout=timeout, allow_redirects=False)
         raw = response.content
         if len(raw) > 64 * 1024 * 1024:
             raise GoogleBlocked('images_response_too_large')

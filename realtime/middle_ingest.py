@@ -267,8 +267,12 @@ class WhaleLinkClient:
             raise ValueError('Unsupported additional collector source')
         self.config=config;self.session=session or requests.Session();self.agent_id=config.whale_agent_id
         self.base_url=collector_endpoint(config)
+        from .middle_ingest_guard import IngestGuard
+        self._ingest_guard = IngestGuard()
         if not config.whale_collector_api_key: raise ValueError('未配置 Whale Collector Key')
     def post(self,path,payload,*,ingest_class=None):
+        if path == '/v1/documents/bulk':
+            self.preflight_ingest(payload, ingest_class=ingest_class or 'normal')
         headers={'Authorization':'Bearer '+self.config.whale_collector_api_key}
         if ingest_class is not None:
             headers['X-Ingest-Class']=ingest_class
@@ -280,6 +284,11 @@ class WhaleLinkClient:
             e=RuntimeError('Whale HTTP '+str(r.status_code));e.status_code=r.status_code
             e.retry_after=r.headers.get('Retry-After');raise e
         return r.json()
+    def preflight_ingest(self, messages, *, ingest_class):
+        from .middle_ingest_guard import IngestGuard
+        guard = self.__dict__.setdefault('_ingest_guard', IngestGuard())
+        guard.check(self.session, self.base_url, self.config.whale_collector_api_key,
+                                 messages, ingest_class)
     def register(self):
         if self.source == 'google_images':
             from .image_collection_config import require_image_collection

@@ -7,13 +7,13 @@ from contextlib import ExitStack
 from datetime import datetime, timezone
 from dataclasses import replace
 from functools import partial
-from .product import ProductStore
+from .product import ProductError, ProductStore
 from .google_local_jobs import LocalJobStore, SCHEMA
 from .middle_maps_runtime import MapsPhases, process_middle_pending
 from .middle_platform_client import MapsMiddlePlatformClient
 from .middle_maps_collector import MapsCollector
 from .middle_maps_contract import CAPABILITIES
-from .maps_provider import search, config
+from .maps_provider import check_review_runtime, config, search
 from pathlib import Path
 
 
@@ -32,6 +32,7 @@ class ParallelMapsRunner:
         self.lanes, self.executor = lanes, executor
         self.jobs = {}
         self.direct_jobs = {}
+        self.next_keyword_claim = 0
 
     def tick(self):
         for job_id, future in list(self.jobs.items()):
@@ -64,6 +65,12 @@ class ParallelMapsRunner:
             if row['bound'] and row['id'] not in self.jobs and self.ready(row, now):
                 self.jobs[row['id']] = self.executor.submit(self.step, row['id'])
 
+        spare_lanes = self.lanes - len(active) - len(direct)
+        if (not queued and spare_lanes > 0
+                and 'keyword_search' in self.phases.collector.supported_task_types
+                and not any(row['keyword'] for row in direct)):
+            if self.claim_keyword():
+                spare_lanes -= 1
         awaiting = next((row for row in active if not row['bound']), None)
         if awaiting:
             if (awaiting['id'] not in self.jobs and self.ready(awaiting, now)
@@ -78,19 +85,27 @@ class ParallelMapsRunner:
                     RETURNING id""").fetchone()
             if row:
                 self.jobs[row['id']] = self.executor.submit(self.step, row['id'], prepare_only=True)
-        elif not active and not queued and len(direct) < self.lanes:
+        elif not active and not queued and spare_lanes > 0:
             tasks = self.phases.collector.post('/v1/collection/tasks/claim', dict(
                 agent_id=self.phases.collector.agent_id,
-                supported_task_types=list(self.phases.collector.supported_task_types),
+                supported_task_types=['live_query'],
                 supported_platforms=['google_maps'], supported_dataset_ids=['google_maps_raw'],
                 declared_capabilities=CAPABILITIES,
-                limit=min(self.lanes - len(direct), 10))).get('tasks') or []
+                limit=min(spare_lanes, 10))).get('tasks') or []
             for task in tasks:
                 self.direct.accept(task)
-        if (active and not queued and len(active) + len(direct) < self.lanes
-                and 'keyword_search' in self.phases.collector.supported_task_types
-                and not any(row['keyword'] for row in direct)):
-            self.direct.claim(['keyword_search'])
+
+    def claim_keyword(self):
+        now = time.monotonic()
+        if now < self.next_keyword_claim:
+            return None
+        self.next_keyword_claim = now + 15
+        try:
+            return self.direct.claim(['keyword_search'])
+        except ProductError as exc:
+            self.next_keyword_claim = time.monotonic() + max(15, getattr(exc, 'retry_after', 0))
+            logging.warning('Maps keyword claim deferred code=%s', exc.code)
+            return None
 
     def step(self, job_id, *, prepare_only=False):
         with self.base.connect() as db:
@@ -120,9 +135,12 @@ def main():
     base_url = settings.get('middle_base_url')
     if not base_url:
         raise RuntimeError('Maps middle endpoint is required; local fallback is disabled')
+    keyword_enabled = settings.get('keyword_monitoring_enabled') is True
+    if keyword_enabled:
+        check_review_runtime(settings)
     consumer = Path(settings.get('consumer_key_file', '/app/state/private/maps-middle-consumer-key')).read_text().strip()
     collector = Path(settings.get('collector_key_file', '/app/state/private/maps-middle-collector-key')).read_text().strip()
-    task_types = ('live_query', 'keyword_search') if settings.get('keyword_monitoring_enabled') is True else ('live_query',)
+    task_types = ('live_query', 'keyword_search') if keyword_enabled else ('live_query',)
     phases = MapsPhases(middle=MapsMiddlePlatformClient(base_url, consumer),
                         collector=MapsCollector(base_url, collector, max_concurrency=lanes,
                                                 load=partial(active_maps_load, store.base) if lanes > 1 else None,
@@ -135,10 +153,10 @@ def main():
         leader.commit()
         from .middle_direct import DirectTasks
         from .config import Config
-        direct_config = replace(Config(), whale_source_platform='google_maps', whale_dataset_id='google_maps_raw',
-                                whale_supported_task_types=task_types)
+        direct_config = replace(Config(), default_proxy_profile='direct', whale_source_platform='google_maps',
+                                whale_dataset_id='google_maps_raw', whale_supported_task_types=task_types)
         direct = DirectTasks(store.base, phases.collector, source='google_maps', search=search,
-                             deadline_lookup=phases.middle.collection_deadline, config=direct_config)
+                             config=direct_config)
         phases.direct = direct
         phases.collector.register()
         runner = None

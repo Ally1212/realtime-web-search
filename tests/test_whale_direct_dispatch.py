@@ -1,6 +1,6 @@
 import unittest
 from datetime import datetime, timedelta, timezone
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, call, patch
 
 from realtime.middle_live_runtime import LiveRunner
 
@@ -142,7 +142,7 @@ class DirectStateTests(unittest.TestCase):
         return r
 
     def state(self):
-        return dict(task=dict(id='ctask_abc', payload={'live_query_id':'lq_abc'}), messages=[dict(dataset_id='google_maps_raw', source=dict(source_platform='google_maps', source_name='test',source_record_key='event'),content={})])
+        return dict(task=dict(id='ctask_abc', payload={'live_query_id':'lq_abc', 'deadline_at':'2099-12-07T00:00:00Z'}), messages=[dict(dataset_id='google_maps_raw', source=dict(source_platform='google_maps', source_name='test',source_record_key='event'),content={})])
 
     def receipt(self, status):
         return dict(dataset_id='google_maps_raw',source_platform='google_maps',source_name='test',source_record_key='event',status=status,document_id='doc',version_id='ver')
@@ -205,7 +205,7 @@ class DirectStateTests(unittest.TestCase):
         runtime.base = MagicMock()
         state = {'task': dict(id='ctask_abc', task_type='live_query', dataset_id='social_media_raw',
                               source_platform='google_trends', payload=dict(resource_kind='content',
-                              live_query_id='lq_abc', query='OpenAI', conditions=[dict(name='unknown')]))}
+                              live_query_id='lq_abc', query='OpenAI', conditions=[dict(name='unknown')], deadline_at='2099-12-07T00:00:00Z'))}
         db = runtime.base.connect.return_value.__enter__.return_value
         db.execute.return_value.fetchone.return_value = {'state': state}
         with patch.object(runtime, 'collect', wraps=DirectTasks.collect.__get__(runtime)), \
@@ -234,7 +234,10 @@ class DirectStateTests(unittest.TestCase):
         r.collect.return_value=messages
         r.collector.post.side_effect=[{},dict(receipts=[self.receipt('unknown')])]
         r.advance(state)
-        r.collector.upload_realtime.assert_called_once_with(messages)
+        r.collector.upload_realtime.assert_called_once()
+        self.assertEqual(r.collector.upload_realtime.call_args.args, (messages,))
+        r.collector.upload_realtime.call_args.kwargs['before_submit']()
+        self.assertIn('ingest_started_at', state)
         self.assertEqual(r.save.call_args.args[0]['messages'],messages)
 
     def test_pending_completion_keeps_heartbeating_until_retry_after(self):
@@ -295,7 +298,7 @@ class DirectStateTests(unittest.TestCase):
                 runtime = self.runner()
                 runtime.source = runtime.platform = platform
                 runtime.base = MagicMock()
-                state = dict(task=dict(id='ctask_cancelled', task_type='live_query', payload={}),
+                state = dict(task=dict(id='ctask_cancelled', task_type='live_query', payload={'deadline_at': '2099-12-07T00:00:00Z'}),
                              stage='waiting_for_collection')
                 db = runtime.base.connect.return_value.__enter__.return_value
                 db.execute.return_value.fetchone.return_value = {'state': state}
@@ -313,7 +316,7 @@ class DirectStateTests(unittest.TestCase):
     def test_deferred_feed_renews_lease_without_retrying_upstream_early(self):
         runtime = self.runner()
         runtime.source = runtime.platform = 'google_trends'
-        state = dict(task=dict(id='ctask_wait', task_type='live_query', payload={}),
+        state = dict(task=dict(id='ctask_wait', task_type='live_query', payload={'deadline_at': '2099-12-07T00:00:00Z'}),
                      stage='waiting_for_collection', retry_at='2026-12-03T12:02:00+00:00')
         runtime.base = MagicMock()
         runtime.ready_task = Mock(return_value={'state': state})
@@ -345,6 +348,7 @@ class DirectStateTests(unittest.TestCase):
         request=maps_request(p)
         task=dict(id='ctask_abc',task_type='live_query',dataset_id='google_maps_raw',source_platform='google_maps',payload={k:v for k,v in request.items() if k not in ('dataset_id','source_platforms','deadline_seconds')})
         task['payload']['live_query_id']='lq_abc'
+        task['payload']['deadline_at']='2099-12-07T00:00:00Z'
         state=dict(task=task,collection_started=True)
         self.assertEqual(maps_parameters(task)['radius_m'],1500)
         with self.assertRaises(ValueError):DirectTasks.collect(r,state)
@@ -370,7 +374,7 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
         self.runtime=DirectTasks(self.base,self.collector,source='google_web',config=replace(self.config,whale_supported_task_types=('live_query',),whale_dataset_id='social_media_raw',whale_source_platform='google_search'))
 
     def task(self):
-        return dict(id='ctask_direct',task_type='live_query',dataset_id='social_media_raw',source_platform='google_search',required_capabilities=['identity','title'],payload=dict(resource_kind='content',live_query_id='lq_direct',query='energy',region='US',language='en',max_items=2))
+        return dict(id='ctask_direct',task_type='live_query',dataset_id='social_media_raw',source_platform='google_search',required_capabilities=['identity','title'],payload=dict(resource_kind='content',live_query_id='lq_direct',query='energy',region='US',language='en',max_items=2,deadline_at=(datetime.now(timezone.utc)+timedelta(minutes=5)).isoformat()))
 
     def keyword_runtime(self):
         config = replace(self.runtime.config, whale_source_platform='google_news',
@@ -386,6 +390,7 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
     def test_feed_lease_check_is_due_independently_of_the_next_source_attempt(self):
         runtime, incoming = self.keyword_runtime()
         incoming['task_type'] = 'live_query'
+        incoming['payload']['deadline_at'] = (datetime.now(timezone.utc) + timedelta(minutes=5)).isoformat()
         future = (datetime.now(timezone.utc) + timedelta(minutes=2)).isoformat()
         state = dict(task=incoming, stage='waiting_for_collection', retry_at=future)
         runtime.save(state)
@@ -656,6 +661,295 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
         self.assertTrue(any(call.args[0].endswith('/heartbeat') for call in self.collector.post.call_args_list))
         self.assertFalse(any(call.args[0].endswith('/claim') for call in self.collector.post.call_args_list))
 
+    def parallel_keywords(self, limit=2):
+        from realtime.middle_direct import CollectorLeaseCapacity
+        network = patch('requests.sessions.Session.send', side_effect=AssertionError('fixture must stay offline'))
+        network.start()
+        self.addCleanup(network.stop)
+        self.collector.max_concurrency = limit
+        _, incoming = self.keyword_runtime()
+        incoming['source_platform'] = 'google_search'
+        runtime = DirectTasks(self.base, self.collector, source='google_web',
+                              config=replace(self.runtime.config, whale_supported_task_types=('live_query', 'keyword_search')))
+        if limit > 1:
+            runtime.lease_capacity = CollectorLeaseCapacity(self.base, self.collector, limit,
+                                                            {'google_search', 'google_news'})
+        incoming.update(attempt_count=1, max_attempts=2)
+        state = dict(task=incoming, stage='waiting_for_keyword', retry_at='2099-01-01T00:00:00+00:00',
+                     keyword=dict(web_pages={'energy:1': [dict(link='https://example.org/saved')]},
+                                  web_failures={'energy:2': dict(reason='google_captcha', retry_at=4070908800)}))
+        runtime.save(state)
+        second = {**incoming, 'id': 'ctask_keyword_second'}
+
+        def post(path, payload, **kwargs):
+            if path.endswith('/claim'):
+                return {'tasks': [second]}
+            return dict(task_id=path.split('/')[-2], control_signal='none')
+
+        self.collector.post.side_effect = post
+        return runtime, state, second
+
+    def test_registered_spare_capacity_claims_second_keyword_without_releasing_first(self):
+        runtime, original, second = self.parallel_keywords()
+        self.assertFalse(runtime.poll(allow_claim=True))
+        claims = [call.args[1] for call in self.collector.post.call_args_list if call.args[0].endswith('/claim')]
+        self.assertEqual(len(claims), 1)
+        self.assertEqual(claims[0]['supported_task_types'], ['live_query', 'keyword_search'])
+        self.assertEqual(claims[0]['limit'], 1)
+        with self.base.connect() as db:
+            rows = db.execute('SELECT task_id,state,status FROM sf_middle_direct_tasks ORDER BY task_id').fetchall()
+        self.assertEqual({row['task_id'] for row in rows}, {original['task']['id'], second['id']})
+        self.assertEqual(next(row for row in rows if row['task_id'] == original['task']['id'])['state'], original)
+        self.assertTrue(all(row['status'] == 'running' for row in rows))
+        with patch.object(runtime, 'advance', return_value=True) as advance:
+            self.assertTrue(runtime.poll(allow_claim=True))
+        self.assertEqual(advance.call_args.args[0]['task']['id'], second['id'])
+        self.assertFalse(any(call.args[0].endswith(('/fail', '/complete', '/pause'))
+                             for call in self.collector.post.call_args_list))
+
+    def test_capacity_includes_other_platform_and_website_leases(self):
+        from psycopg.types.json import Jsonb
+        from realtime.product import ProductStore
+        runtime, original, second = self.parallel_keywords()
+        for occupancy in ('peer', 'website'):
+            with self.subTest(occupancy=occupancy):
+                if occupancy == 'peer':
+                    peer, _ = self.keyword_runtime()
+                    peer.save(dict(task={**self.task(), 'id': 'ctask_peer', 'source_platform': 'google_news'}))
+                else:
+                    store = ProductStore(self.dsn)
+                    account = store.create_account(dict(name='capacity', monthly_limit=5))
+                    owner = store.authenticate(account['api_key'], rate_limit=False)
+                    job_id, _ = store.submit(owner, dict(query='energy', provider='middle'), 'capacity', runtime.config)
+                    with self.base.connect() as db:
+                        db.execute("UPDATE sf_jobs SET status='running',response=%s WHERE id=%s",
+                                   (Jsonb(dict(task={**self.task(), 'id': 'ctask_site'}, stage='collecting')), job_id))
+                self.collector.post.reset_mock()
+                with patch.object(runtime, 'advance_keyword', wraps=runtime.advance_keyword) as advance:
+                    runtime.poll(allow_claim=True)
+                self.assertEqual(advance.call_args.args[0]['task']['id'], original['task']['id'])
+                self.assertFalse(any(call.args[0].endswith('/claim') for call in self.collector.post.call_args_list))
+                website = object.__new__(LiveRunner)
+                website.lease_capacity = runtime.lease_capacity
+                self.assertFalse(website.claim_website_task({}, {}, False))
+                with self.base.connect() as db:
+                    db.execute("UPDATE sf_middle_direct_tasks SET status='succeeded' WHERE task_id='ctask_peer'")
+
+    def test_keyword_claim_failure_keeps_the_original_checkpoint_and_cooldown(self):
+        import requests
+        runtime, original, second = self.parallel_keywords()
+        error = requests.Timeout('claim acknowledgement unknown')
+
+        def post(path, payload, **kwargs):
+            if path.endswith('/claim'):
+                raise error
+            return dict(task_id=path.split('/')[-2], control_signal='none')
+
+        self.collector.post.side_effect = post
+        runtime.poll(allow_claim=True)
+        runtime.poll(allow_claim=True)
+        self.assertEqual(sum(request.args[0].endswith('/claim') for request in self.collector.post.call_args_list), 1)
+        with self.base.connect() as db:
+            row = db.execute('SELECT state,status FROM sf_middle_direct_tasks WHERE task_id=%s',
+                             (original['task']['id'],)).fetchone()
+        self.assertEqual(row, dict(state=original, status='running'))
+        self.assertFalse(any(call.args[0].endswith('/fail') for call in self.collector.post.call_args_list))
+
+    def test_website_and_keyword_claims_cannot_both_take_the_last_slot(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Barrier
+        from time import sleep
+
+        from realtime.product import ProductStore
+        runtime, original, second = self.parallel_keywords()
+        store = ProductStore(self.dsn)
+        account = store.create_account(dict(name='capacity race', monthly_limit=5))
+        owner = store.authenticate(account['api_key'], rate_limit=False)
+        job_id, _ = store.submit(owner, dict(query='energy', provider='middle'), 'capacity-race', runtime.config)
+        live = self.task()
+        state = dict(middle_query_id=live['payload']['live_query_id'], platform_task_ids=[live['id']])
+        website = object.__new__(LiveRunner)
+        website.source, website.config = 'google_web', runtime.config
+        website.store, website.collector, website.lease_capacity = store, self.collector, runtime.lease_capacity
+        website.direct = runtime
+        self.collector.source = 'google_web'
+        start = Barrier(2)
+
+        def post(path, payload):
+            sleep(.05)
+            return dict(tasks=[second if payload['supported_task_types'] == ['keyword_search'] else live])
+
+        def claim_website():
+            start.wait(timeout=5)
+            return website.claim_website_task({'id': job_id}, state, True)
+
+        def claim_keyword():
+            start.wait(timeout=5)
+            return runtime.claim(['keyword_search'])
+
+        self.collector.post.side_effect = post
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            website_claim = pool.submit(claim_website)
+            keyword_claim = pool.submit(claim_keyword)
+            self.assertEqual(sum(map(bool, (website_claim.result(timeout=5), keyword_claim.result(timeout=5)))), 1)
+        self.collector.post.assert_called_once()
+        self.assertEqual(runtime.lease_capacity.load(), 2)
+
+    def test_same_platform_keyword_pulses_renew_peers_once_and_isolate_controls(self):
+        from realtime.middle_keyword_runtime import Runner
+        runtime, original, second = self.parallel_keywords()
+        runtime.accept(second)
+        calls = []
+
+        def post(path, payload, **kwargs):
+            task_id = path.split('/')[-2]
+            calls.append(task_id)
+            return dict(task_id=task_id, control_signal='pause' if task_id == original['task']['id'] else 'none')
+
+        def advance(runner, state):
+            runner.client.pulse(second['id'])
+
+        self.collector.post.side_effect = post
+        with patch.object(Runner, 'advance', advance):
+            self.assertTrue(runtime.poll(allow_claim=False))
+        self.assertEqual(calls.count(original['task']['id']), 1)
+        self.assertEqual(calls.count(second['id']), 1)
+        with self.base.connect() as db:
+            statuses = {row['task_id']: row['status'] for row in db.execute(
+                'SELECT task_id,status FROM sf_middle_direct_tasks').fetchall()}
+        self.assertEqual(statuses, {original['task']['id']: 'lease_lost', second['id']: 'running'})
+        calls.clear()
+        self.collector.post.side_effect = lambda path, payload, **kwargs: dict(task_id=path.split('/')[-2], control_signal='cancel')
+        with patch.object(Runner, 'advance', advance):
+            runtime.poll(allow_claim=False)
+        with self.base.connect() as db:
+            self.assertEqual(db.execute('SELECT status FROM sf_middle_direct_tasks WHERE task_id=%s',
+                                        (second['id'],)).fetchone()['status'], 'lease_lost')
+
+    def test_website_renewal_skips_the_keyword_being_advanced(self):
+        from realtime.middle_keyword_runtime import Runner
+        runtime, original, second = self.parallel_keywords()
+        runtime.accept(second)
+        self.collector.post.side_effect = lambda path, payload: dict(
+            task_id=path.split('/')[-2], control_signal='none')
+
+        def advance(runner, state):
+            runtime.renew_keywords()
+
+        with patch.object(Runner, 'advance', advance):
+            runtime.poll(allow_claim=False)
+        self.assertEqual([call.args[0] for call in self.collector.post.call_args_list],
+                         [f"/v1/collection/tasks/{original['task']['id']}/heartbeat"])
+
+    def test_confirmed_keyword_completion_wins_over_in_flight_renewal_loss(self):
+        from realtime.middle_keyword_runtime import Runner
+        runtime, original, second = self.parallel_keywords()
+        runtime.accept(second)
+
+        def plan(runner, state, pulse):
+            state.update(rows=[], checkpoint=dict(version=1, cursor='', high_watermark=second['payload']['until']))
+
+        def post(path, payload):
+            if path.endswith('/complete'):
+                with self.base.connect() as db:
+                    db.execute("""UPDATE sf_middle_direct_tasks SET status='lease_lost',
+                        state=jsonb_set(state,'{stage}','"lease_lost"') WHERE task_id=%s""", (second['id'],))
+                return dict(task=dict(id=second['id'], status='succeeded'))
+            return dict(task_id=path.split('/')[-2], control_signal='none')
+
+        self.collector.post.side_effect = post
+        with patch.object(Runner, 'plan', plan):
+            runtime.poll(allow_claim=False)
+        with self.base.connect() as db:
+            row = db.execute('SELECT status,state FROM sf_middle_direct_tasks WHERE task_id=%s',
+                             (second['id'],)).fetchone()
+        self.assertEqual(row['status'], 'succeeded')
+        self.assertIn('completion', row['state']['keyword'])
+        self.assertEqual(row['state']['task']['attempt_count'], second['attempt_count'])
+        self.assertFalse(any(call.args[0].endswith('/fail') for call in self.collector.post.call_args_list))
+
+    def test_cooling_keyword_rotation_and_due_checkpoint_survive_dispatch_restart(self):
+        runtime, original, second = self.parallel_keywords()
+        runtime.save(dict(task=second, retry_at='2099-01-01T00:00:00+00:00'))
+        with self.base.connect() as db:
+            db.execute("UPDATE sf_middle_direct_tasks SET updated_at=now()-interval '1 hour' WHERE task_id=%s",
+                       (original['task']['id'],))
+        runtime.poll(allow_claim=False)
+        with self.base.connect() as db:
+            self.assertEqual(runtime.ready_task(db)['state']['task']['id'], second['id'])
+            db.execute("""UPDATE sf_middle_direct_tasks SET state=jsonb_set(state,'{retry_at}',
+                '"2000-01-01T00:00:00+00:00"') WHERE task_id=%s""", (original['task']['id'],))
+        resumed = DirectTasks(self.base, self.collector, source=runtime.source, config=runtime.config)
+        resumed.lease_capacity = runtime.lease_capacity
+        with patch.object(resumed, 'advance', return_value=True) as advance:
+            resumed.poll(allow_claim=False)
+        self.assertEqual(advance.call_args.args[0]['task']['id'], original['task']['id'])
+        self.assertEqual(advance.call_args.args[0]['keyword'], original['keyword'])
+
+    def test_shared_collector_reports_all_leases_even_when_bound_client_reports_one(self):
+        from realtime.middle_keyword_runtime import Runner
+        runtime, original, second = self.parallel_keywords()
+        runtime.accept(second)
+        runner = object.__new__(LiveRunner)
+        runner.source, runner.live_enabled = 'google_web', False
+        runner.store, runner.collector, runner.config = Mock(base=self.base), self.collector, runtime.config
+        runner.source_runners = Mock(return_value=({'google_web': runner}, {'google_web': runtime}))
+
+        def advance(keyword_runner, state):
+            keyword_runner.client.heartbeat(1)
+
+        with patch.object(Runner, 'advance', advance), \
+                patch.dict('os.environ', SEARCHFLOW_WEB_COLLECTION_SLOTS='24'), \
+                patch('realtime.middle_live_runtime.wait_for_web_queue', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                runner.run()
+        self.assertEqual(self.collector.max_concurrency, 24)
+        self.collector.heartbeat.assert_called_once_with(2)
+        self.assertIs(runtime.lease_capacity, runner.lease_capacity)
+        self.assertEqual(runner.lease_capacity.limit, 24)
+
+    def test_shared_direct_live_heartbeat_renews_task_without_overwriting_agent_load(self):
+        runtime, original, second = self.parallel_keywords()
+        live = self.task()
+        runtime.accept(live)
+        stopped = Mock()
+        stopped.wait.side_effect = [False, True]
+
+        def thread(*, target, daemon):
+            return Mock(start=target)
+
+        with patch('realtime.middle_direct.threading.Event', return_value=stopped), \
+                patch('realtime.middle_direct.threading.Thread', side_effect=thread), \
+                patch.object(runtime, 'collect', side_effect=RuntimeError('stop after renewal')):
+            with self.assertRaisesRegex(RuntimeError, 'stop after renewal'):
+                runtime.advance(dict(task=live))
+        self.collector.heartbeat.assert_not_called()
+        pulses = [call.args[0] for call in self.collector.post.call_args_list if call.args[0].endswith('/heartbeat')]
+        self.assertEqual(pulses.count(f"/v1/collection/tasks/{live['id']}/heartbeat"), 2)
+
+    def test_registered_runner_reports_restored_load_before_its_first_claim(self):
+        runtime, original, second = self.parallel_keywords()
+        runner = object.__new__(LiveRunner)
+        runner.source, runner.live_enabled = 'google_web', False
+        runner.store, runner.collector, runner.config = Mock(base=self.base), self.collector, runtime.config
+        runner.source_runners = Mock(return_value=({'google_web': runner}, {'google_web': runtime}))
+        with patch.dict('os.environ', SEARCHFLOW_WEB_COLLECTION_SLOTS='24'), \
+                patch('realtime.middle_live_runtime.wait_for_web_queue', side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                runner.run()
+        calls = self.collector.mock_calls
+        self.assertLess(calls.index(call.register()), calls.index(call.heartbeat(1)))
+        claim = next(index for index, request in enumerate(calls)
+                     if request[0] == 'post' and request.args[0].endswith('/claim'))
+        self.assertLess(calls.index(call.heartbeat(1)), claim)
+        self.assertEqual(runner.lease_capacity.load(), 2)
+
+    def test_registered_single_slot_retains_serial_keyword_claiming(self):
+        runtime, original, second = self.parallel_keywords(limit=1)
+        runtime.poll(allow_claim=True)
+        claims = [call.args[1] for call in self.collector.post.call_args_list if call.args[0].endswith('/claim')]
+        self.assertEqual([claim['supported_task_types'] for claim in claims], [['live_query']])
+
     def test_keyword_pending_failure_survives_restart_without_recollecting(self):
         import requests
         from realtime.middle_keyword import KeywordTaskError
@@ -814,13 +1108,14 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
             with self.base.connect() as db:
                 before = db.execute('SELECT state FROM sf_middle_direct_tasks').fetchone()['state']
             self.assertEqual(list(before['keyword']['web_pages']), ['energy:1'])
-            self.assertEqual(before['keyword']['web_failures']['energy:2']['retry_at'], 2800.)
+            self.assertEqual(before['keyword']['web_failures']['energy:2']['retry_at'], 1060.)
             resumed = DirectTasks(self.base, self.collector, source=runtime.source, config=runtime.config)
             with patch('realtime.middle_direct.datetime', wraps=datetime) as wall:
-                wall.now.return_value = datetime.fromtimestamp(2000., timezone.utc)
+                clock[0] = 1059.
+                wall.now.return_value = datetime.fromtimestamp(clock[0], timezone.utc)
                 self.assertFalse(resumed.poll(allow_claim=False))
                 self.assertEqual(discovery._discover_google_page.call_count, 2)
-                clock[0] = 2801.
+                clock[0] = 1060.
                 wall.now.return_value = datetime.fromtimestamp(clock[0], timezone.utc)
                 self.assertFalse(resumed.poll(allow_claim=False))
         with self.base.connect() as db:
@@ -856,7 +1151,7 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
         runtime.source, runtime.platform = 'google_web', 'google_search'
         challenge = GoogleBlocked('google_captcha', captcha=True)
         discovery = Mock()
-        discovery._discover_google_page.side_effect = [challenge, challenge, []]
+        discovery._discover_google_page.side_effect = [challenge, challenge, challenge, []]
         discovery.transport.last_serp_response = {'upstream_metadata': {'organic_link_counts': {'observed': 0, 'saved': 0}}}
 
         def post(path, payload):
@@ -875,20 +1170,26 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
                 patch('realtime.middle_direct.datetime', wraps=datetime) as wall:
             wall.now.side_effect = lambda *args: datetime.fromtimestamp(clock[0], timezone.utc)
             self.assertFalse(runtime.poll(allow_claim=False))
-            clock[0] = 2800.
+            clock[0] = 1060.
+            self.assertFalse(runtime.poll(allow_claim=False))
+            self.assertFalse(any(call.args[0].endswith('/fail') for call in self.collector.post.call_args_list))
+            clock[0] = 1179.
+            self.assertFalse(runtime.poll(allow_claim=False))
+            self.assertEqual(discovery._discover_google_page.call_count, 2)
+            clock[0] = 1180.
             self.assertTrue(runtime.poll(allow_claim=False))
             with self.base.connect() as db:
                 row = db.execute('SELECT state,status FROM sf_middle_direct_tasks').fetchone()
             self.assertEqual(row['status'], 'failed')
             failure = row['state']['keyword']['web_failures']['energy:1']
-            self.assertEqual(failure['retry_at'], 4600.)
+            self.assertEqual(failure['retry_at'], 1420.)
             self.assertNotIn('refused', failure)
             self.assertTrue(runtime.accept(incoming))
             self.assertFalse(runtime.poll(allow_claim=False))
-            self.assertEqual(discovery._discover_google_page.call_count, 2)
-            clock[0] = 4600.
-            self.assertFalse(runtime.poll(allow_claim=False))
             self.assertEqual(discovery._discover_google_page.call_count, 3)
+            clock[0] = 1420.
+            self.assertFalse(runtime.poll(allow_claim=False))
+            self.assertEqual(discovery._discover_google_page.call_count, 4)
         with self.base.connect() as db:
             row = db.execute('SELECT state,status FROM sf_middle_direct_tasks').fetchone()
         self.assertEqual(row['status'], 'running')
@@ -1002,9 +1303,10 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
         state['retry_at'] = '2000-01-01T00:00:00+00:00'
         self.runtime.save(state)
         restarted = DirectTasks(self.base, self.collector, source='google_web', config=self.runtime.config)
-        def recover(cid, config, *, should_continue, skip_web_pages):
+        def recover(cid, config, *, should_continue, skip_web_pages, collection_stop_at):
             self.assertEqual(cid, state['campaign_id'])
             self.assertEqual(skip_web_pages, {1})
+            self.assertEqual(collection_stop_at, state['collection_deadline_at'])
             save_pages(cid, range(2, 12))
             return ()
         receipts = [dict(status='accepted', document_id=f'doc_{page}', version_id=f'ver_{page}')
@@ -1080,6 +1382,7 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
         self.runtime.deadline_lookup = Mock(return_value=datetime.now(timezone.utc) +
                                             timedelta(seconds=WEB_DELIVERY_RESERVE_SECONDS + 5))
         task = self.task()
+        task['payload']['deadline_at'] = self.runtime.deadline_lookup.return_value.isoformat()
         task['payload']['max_items'] = 20
         self.runtime.accept(task)
         def sample(cid, config, **kwargs):
@@ -1116,13 +1419,14 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
         from realtime.product import now
         deadline = now()+timedelta(seconds=WEB_DELIVERY_RESERVE_SECONDS-5)
         self.runtime.deadline_lookup = Mock(return_value=deadline)
+        task['payload']['deadline_at'] = deadline.isoformat()
         self.runtime.accept(task)
         receipts = [dict(status='accepted', document_id='doc_saved', version_id='ver_saved')]
         with patch('realtime.serp_worker.run_serp_campaign') as run, \
              patch('realtime.middle_direct.processing_receipts', return_value=receipts):
             self.assertTrue(self.runtime.poll(allow_claim=False))
             run.assert_not_called()
-        self.runtime.deadline_lookup.assert_called_once_with(task['payload']['live_query_id'], task['id'])
+        self.runtime.deadline_lookup.assert_not_called()
         with self.base.connect() as db:
             final = db.execute('SELECT state,status FROM sf_middle_direct_tasks').fetchone()
         self.assertEqual(final['status'], 'succeeded')
@@ -1182,7 +1486,7 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
             state=db.execute('SELECT state FROM sf_middle_direct_tasks').fetchone()['state']
             self.assertEqual(db.execute('SELECT count(*) n FROM sf_jobs').fetchone()['n'],0)
         with patch('realtime.serp_worker.run_serp_campaign') as run:
-            def record(cid,config,*,should_continue):
+            def record(cid,config,*,should_continue,collection_stop_at):
                 self.assertTrue(should_continue())
                 self.record(cid,'google_web','https://example.org/direct','Direct result')
                 for page in range(2, 12):
@@ -1392,7 +1696,7 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
             state = db.execute('SELECT state FROM sf_middle_direct_tasks').fetchone()['state']
         attempts = []
 
-        def collect_pages(cid, config, *, should_continue, skip_web_pages=(), refresh_web_pages=()):
+        def collect_pages(cid, config, *, should_continue, skip_web_pages=(), refresh_web_pages=(), collection_stop_at=None):
             self.assertEqual(config.google_web_max_pages, 11)
             self.assertTrue(should_continue())
             attempts.append((set(skip_web_pages), set(refresh_web_pages)))

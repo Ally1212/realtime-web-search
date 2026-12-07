@@ -17,9 +17,13 @@ VERSION = '1.18.2'
 BINARY_SHA256 = '468eec927939b3bcbdd94c59d6d7eef7472b5365409d66545bbe78cc910b309f'
 REVIEW_BINARY_SHA256 = '5451b453d465ebaf80dda85ab6a5f59a7ccc369b7448c1e552e1f295817fc24d'
 EXPLICIT_ZERO_REVIEW_BINARY_SHA256 = 'ab58aecc83360604879d5dff574f4b22006854d42517d30391dec2cd9797d1a2'
+LIMITED_VIEW_REVIEW_BINARY_SHA256 = '76d42f550bf87a8f954a0221836959d059a40cb2299d2c4318e337201e8fb09e'
+REVIEW_PLAYWRIGHT_VERSION = '1.61.1'
 COVERAGE_MARKER = 'SEARCHFLOW_MAPS_COVERAGE_V1'
+LIMITED_VIEW_MARKER = 'SEARCHFLOW_MAPS_LIMITED_VIEW_V1'
 TTL = 24 * 3600
 FAST_MAX_PLACES = 21
+REVIEW_MAX_PLACES = 100
 DEEP_TIMEOUT_SECONDS = 540
 DELIVERY_RESERVE_SECONDS = 60
 MIN_EMPTY_OUTPUT_RETRY_SECONDS = 120
@@ -220,11 +224,53 @@ def search(p, *, deadline_at=None):
     return _search(p, deadline_at=deadline_at)
 
 
-def search_reviews(p, *, deadline_at=None):
-    return _search(p, deadline_at=deadline_at, include_reviews=True)
+def search_reviews(p, *, deadline_at=None, keep_partial=False):
+    return _search(p, deadline_at=deadline_at, include_reviews=True, keep_partial=keep_partial)
+
+
+def _verify_binary(binary, *, reviews):
+    expected = ((REVIEW_BINARY_SHA256, EXPLICIT_ZERO_REVIEW_BINARY_SHA256, LIMITED_VIEW_REVIEW_BINARY_SHA256)
+                if reviews else (BINARY_SHA256,))
+    try:
+        with open(binary, 'rb') as stream:
+            checksum = hashlib.file_digest(stream, 'sha256').hexdigest()
+    except (OSError, TypeError):
+        raise ProductError('maps_unavailable', '地图采集程序不可用', 503) from None
+    if checksum not in expected:
+        raise ProductError('maps_binary_mismatch', '地图程序版本校验失败', 503)
+
+
+def check_review_runtime(settings):
+    binary, cache = settings.get('review_binary'), settings.get('review_browser_cache')
+    if (not isinstance(binary, str) or not os.access(binary, os.X_OK)
+            or not isinstance(cache, str) or not cache):
+        raise ProductError('maps_review_runtime_unavailable', '地图评论采集依赖不可用', 503)
+    _verify_binary(binary, reviews=True)
+    with tempfile.TemporaryDirectory(prefix='searchflow-maps-review-check-') as folder:
+        home = _review_browser_home(Path(folder), cache)
+        driver = home / '.cache/ms-playwright-go' / REVIEW_PLAYWRIGHT_VERSION
+        if not os.access(driver / 'node', os.X_OK) or not os.access(driver / 'package/cli.js', os.R_OK):
+            raise ProductError('maps_review_driver_unavailable', '地图评论浏览器驱动不可用', 503)
+        if not any(path.is_dir() for path in (home / '.cache/ms-playwright').iterdir()):
+            raise ProductError('maps_review_browser_unavailable', '地图评论浏览器缓存不可用', 503)
+
+
+def _review_limited_view(logs, raw):
+    markers = [line.split() for line in logs.splitlines() if line.startswith(LIMITED_VIEW_MARKER + ' ')]
+    if len(markers) != 1 or len(markers[0]) != 3 or not raw:
+        return False
+    _, seed, count = markers[0]
+    if (not re.fullmatch(r'[1-9][0-9]{0,2}', count) or not len(raw) <= int(count) <= 500
+            or any(not isinstance(place, dict) or place.get('input_id') != seed
+                   or not isinstance(place.get('data_id'), str) or not place['data_id'] for place in raw)):
+        return False
+    return len({place['data_id'] for place in raw}) == len(raw)
 
 
 def _review_coverage(logs, raw):
+    if any(line == LIMITED_VIEW_MARKER or line.startswith(LIMITED_VIEW_MARKER + ' ')
+           for line in logs.splitlines()):
+        return None
     markers = [line.split() for line in logs.splitlines() if line.startswith(COVERAGE_MARKER + ' ')]
     if len(markers) != 1 or len(markers[0]) != 4 or not raw:
         return None
@@ -258,26 +304,19 @@ def _review_browser_home(root, installed):
     return home
 
 
-def _search(p, *, deadline_at, include_reviews=False):
+def _search(p, *, deadline_at, include_reviews=False, keep_partial=False):
     if not availability()['enabled']: raise ProductError('maps_disabled','地图查询尚未启用',503)
     p=prepare(p); settings=config(); binary=settings.get('binary','/opt/maps/scraper')
     review_binary = settings.get('review_binary') if include_reviews else None
     if review_binary:
         binary = review_binary
-    expected_checksums = ((REVIEW_BINARY_SHA256, EXPLICIT_ZERO_REVIEW_BINARY_SHA256)
-                          if review_binary else (BINARY_SHA256,))
-    # A release hash is pinned at worker startup as well as before execution.
-    try:
-        with open(binary,'rb') as stream:
-            checksum=hashlib.file_digest(stream,'sha256').hexdigest()
-    except OSError: raise ProductError('maps_unavailable','地图采集程序不可用',503) from None
-    if checksum not in expected_checksums: raise ProductError('maps_binary_mismatch','地图程序版本校验失败',503)
+    _verify_binary(binary, reviews=bool(review_binary))
     with tempfile.TemporaryDirectory(prefix='searchflow-maps-') as folder:
         query=p['query']+(' '+p['included_type'] if p['mode']=='text' and p.get('included_type') else '')
         root=Path(folder); (root/'queries.txt').write_text(query+'\n')
-        requested=p.get('max_places',FAST_MAX_PLACES)
+        requested=p.get('max_places', REVIEW_MAX_PLACES if include_reviews else FAST_MAX_PLACES)
         deep=requested>FAST_MAX_PLACES or include_reviews
-        depth=min(25,math.ceil(requested/6)) if requested>FAST_MAX_PLACES else 1
+        depth=min(25,math.ceil(requested/6)) if p.get('max_places',FAST_MAX_PLACES)>FAST_MAX_PLACES else 1
         if review_binary:
             depth = max(depth, 4)
         timeout = 360 if deep else 75
@@ -312,7 +351,8 @@ def _search(p, *, deadline_at, include_reviews=False):
         timeout_error = ProductError('maps_timeout', '地图查询超时，请稍后重试', 504)
         logs=(root/'run.log').read_text(errors='replace')
         provider_confirmed = '"status":"success"' in logs and '"level":"error"' not in logs
-        if timed_out and (include_reviews or not deep or not provider_confirmed):
+        can_keep_review_output = review_binary and keep_partial
+        if timed_out and (not provider_confirmed or not deep or (include_reviews and not can_keep_review_output)):
             raise timeout_error
         if not timed_out and (code or not provider_confirmed):
             raise ProductError('maps_upstream_failed','地图来源暂未返回有效响应，请稍后重试',502)
@@ -323,6 +363,8 @@ def _search(p, *, deadline_at, include_reviews=False):
             with file.open() as stream:
                 for line in stream:
                     if len(line)>2*1024*1024 or len(raw)>500:raise ValueError()
+                    if timed_out and can_keep_review_output and not line.endswith('\n'):
+                        break
                     if line.strip():
                         try:
                             value = json.loads(line)
@@ -344,7 +386,8 @@ def _search(p, *, deadline_at, include_reviews=False):
                 raise timeout_error
             raise ProductError('maps_no_verifiable_output', '地图来源未生成可验证的结果', 502)
     provider_count = len(raw)
-    coverage_basis = _review_coverage(logs, raw) if review_binary else None
+    limited_view = _review_limited_view(logs, raw) if review_binary else False
+    coverage_basis = _review_coverage(logs, raw) if review_binary and not timed_out else None
     all_places, raw, outside = _normalize_observation(raw, p, filter_outside=deep)
     places = all_places[:requested]
     if timed_out and not places:
@@ -356,11 +399,15 @@ def _search(p, *, deadline_at, include_reviews=False):
         unique_entity_count=unique_raw,duplicate_occurrence_count=0 if raw == [None] else len(raw)-unique_raw,
         provider_depth=depth,provider_mode='browser' if deep else 'fast',truncated=unique_raw>len(places),
         provider_timed_out=timed_out,
-        stop_reason=('provider_timeout' if timed_out else 'requested_limit_reached' if len(places)>=requested
+        stop_reason=('provider_timeout' if timed_out else 'provider_limited_view' if limited_view
+                     else 'requested_limit_reached' if len(places)>=requested
                      else 'provider_scan_ended' if deep else 'provider_response_ended'),
         coverage_complete=bool(coverage_basis and unique_raw == len(places)),
-        coverage_status='provider_scan_verified' if coverage_basis and unique_raw == len(places)
+        coverage_status='provider_limited_view' if limited_view else
+        'provider_scan_verified' if coverage_basis and unique_raw == len(places)
         else 'not_independently_verified')
+    if limited_view:
+        coverage['provider_limited_view'] = True
     if coverage['coverage_complete']:
         coverage['coverage_basis'] = coverage_basis
     return dict(places=places,raw_response=raw,provider='gosom',provider_version=VERSION,provider_request_id=None,
