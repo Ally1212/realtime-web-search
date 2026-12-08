@@ -21,12 +21,20 @@ TASK_TYPE = 'keyword_search'
 SOURCE_NAME = 'searchflow.google-news.keyword'
 VALIDATION_DATASET = 'validation_raw'
 CAPABILITIES = ('identity', 'title')
+WEB_CAPABILITIES = (*CAPABILITIES, 'body')
 FEED_LIMIT = 100
 CURSOR_PREFIX = 'searchflow-news-v1:'
 WEB_DISCOVERY_MODE = 'link_discovery'
 WEB_DISCOVERY_ID_PREFIX = 'searchflow-web-link:'
 IDENTIFIER = re.compile(r'[a-zA-Z0-9_-]{1,256}')
 TIMESTAMP = re.compile(r'([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2})(?:\.([0-9]{1,9}))?(Z|[+-][0-9]{2}:[0-9]{2})')
+
+
+def keyword_capabilities(platform):
+    if platform == 'google_search':
+        from .web_discovery_snapshot import observation_snapshots_enabled
+        return (*WEB_CAPABILITIES, 'metrics') if observation_snapshots_enabled() else WEB_CAPABILITIES
+    return CAPABILITIES
 
 
 class KeywordTaskError(ValueError):
@@ -106,7 +114,7 @@ class KeywordTask:
         if not isinstance(cursor, str) or len(cursor) > 2048:
             raise KeywordTaskError('invalid_keyword_cursor')
         capabilities = task.get('required_capabilities') or []
-        if not isinstance(capabilities, list) or any(value not in CAPABILITIES for value in capabilities):
+        if not isinstance(capabilities, list) or any(value not in keyword_capabilities(platform) for value in capabilities):
             raise KeywordTaskError('unsupported_keyword_capability')
         options = None
         web_mode = 'publication'
@@ -277,15 +285,25 @@ def build_message(item, task, dataset, agent_id, seen_at=None):
         content['external_content_id'] = WEB_DISCOVERY_ID_PREFIX + identity
         metadata.update(time_basis='first_observed_at', first_observed_at=discovered_at,
                         publication_time_status='unknown')
+        snippet = item.get('snippet')
+        if isinstance(snippet, str) and snippet.strip():
+            content.update(body_text=snippet, body_format='plain')
+            capabilities.append('body')
+            metadata.update(body_source='google_search_snippet', body_description='Google搜索摘要，非网页全文',
+                            is_full_page_body=False)
         content['status'] = 'active'
         content['metadata'] = {key: metadata[key] for key in (
             'time_basis', 'first_observed_at', 'publication_time_status')}
+        if 'body' in capabilities:
+            content['metadata'].update({key: metadata[key] for key in (
+                'body_source', 'body_description', 'is_full_page_body')})
         content['platform_payload'] = dict(
             schema_version='searchflow-web-link-discovery-1', scope=task.scope, task_id=task.task_id,
             identity=identity, canonical_url=item['canonical_url'], source_url=item['link'],
             title=item.get('title'), snippet=item.get('snippet'), matched_keyword=item['matched_term'],
             first_observed_at=discovered_at, time_basis='first_observed_at',
-            published_at=None, publication_time_status='unknown')
+            published_at=None, publication_time_status='unknown', body_source='google_search_snippet',
+            body_description='Google搜索摘要，非网页全文', is_full_page_body=False)
         source_name = 'searchflow.google_search.link_discovery'
         record_key = f'web-link-discovery:observation-2:{canonical_hash([dataset, task.task_id, task.scope, identity])}'
     source = dict(source_platform=task.platform, source_name=source_name,

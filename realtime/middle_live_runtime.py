@@ -458,8 +458,10 @@ class LiveRunner:
         self.middle = (SearchMiddlePlatformClient(self.collector.base_url, consumer_key,
                                                 source=self.source, dataset_id=config.whale_dataset_id)
                        if self.live_enabled else None)
+        from .middle_keyword_runtime import web_link_discovery_enabled
         self.reader = (WhaleReadbackClient(self.collector.base_url, consumer_key, min_interval_seconds=2)
-                       if self.live_enabled else None)
+                       if self.live_enabled or consumer_key and self.source == 'google_web'
+                       and web_link_discovery_enabled() else None)
 
     def stop_campaign(self, state, status='canceled'):
         if state.get('local_campaign_id'):
@@ -1234,7 +1236,7 @@ class LiveRunner:
         direct_source = 'google_web' if SOURCE_PLATFORMS[self.source] == 'google_search' else self.source
         middle = getattr(self, 'middle', None)
         self.direct = DirectTasks(self.store.base, self.collector, source=direct_source,
-                                  config=self.config)
+                                  config=self.config, readback=getattr(self, 'reader', None))
         dispatch = {direct_source: self.direct}
         runners = {self.source: self}
         if direct_source == 'google_web' and getattr(self, 'live_enabled', True):
@@ -1486,7 +1488,9 @@ if __name__ == '__main__':
     logging.basicConfig(level=logging.INFO)
     config = Config()
     live = 'live_query' in config.whale_supported_task_types
-    key = Path(os.getenv('SEARCHFLOW_MIDDLE_CONSUMER_KEY_FILE','/app/state/private/middle-consumer-key')).read_text().strip() if live else ''
+    from .middle_keyword_runtime import web_link_discovery_enabled
+    readback_required = live or config.whale_source_platform == 'google_search' and web_link_discovery_enabled()
+    key = Path(os.getenv('SEARCHFLOW_MIDDLE_CONSUMER_KEY_FILE','/app/state/private/middle-consumer-key')).read_text().strip() if readback_required else ''
     additional = {}
     if manifest := os.getenv('SEARCHFLOW_MIDDLE_ADDITIONAL_SOURCES_FILE'):
         for source, settings in json.loads(Path(manifest).read_text()).items():

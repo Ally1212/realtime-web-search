@@ -16,6 +16,7 @@ import requests
 from scripts.keyword_monitor_acceptance import verify_document, verify_round_deliveries, verify_rounds
 from realtime import serp_worker
 from realtime.config import Config
+from realtime.middle_ingest import canonical_hash
 from realtime.middle_keyword import CURSOR_PREFIX, KeywordTask, KeywordTaskDeferred, KeywordTaskError, build_message, read_news, timestamp
 from realtime.middle_keyword_publication import PublicationReader, outside_publication_period, publication_metadata
 from realtime.middle_keyword_runtime import Client, Journal, Runner, Settings, main, settings
@@ -72,6 +73,7 @@ class Fixture:
         self.documents = {}
         self.events = {}
         self.versions = {}
+        self.ingest_messages = {}
         self.submissions = []
         self.calls = []
         self.feed = rss()
@@ -86,6 +88,22 @@ class Fixture:
         self.calls.append(path)
         if path.startswith('/rss'):
             return 200, self.feed
+        if path in ('/v1/documents/batch-get', '/v1/versions/batch-get'):
+            if auth != 'Bearer fixture-consumer':
+                return 403, {}
+            if path == '/v1/documents/batch-get':
+                return 200, {'documents': [dict(document_id=identity, document=dict(
+                    next(doc for doc in self.documents.values() if doc['id'] == identity),
+                    dataset_id=self.dataset_id, source_platform=self.platform)) for identity in body['document_ids']]}
+            versions = []
+            for pair in body['items']:
+                message = self.ingest_messages[pair['version_id']]
+                versions.append(dict(pair, version=dict(pair, content_hash=canonical_hash(message['content']),
+                    text_hash=hashlib.sha256(message['content'].get('body_text', '').encode()).hexdigest(),
+                    raw_payload_hash=message['source']['payload_hash']),
+                    body=message['content'].get('body_text', ''),
+                    platform_payload=message['content'].get('platform_payload')))
+            return 200, {'versions': versions}
         if path.startswith('/v1/documents/') and body is None:
             if auth != 'Bearer fixture-consumer':
                 return 403, {}
@@ -160,6 +178,7 @@ class Fixture:
                     document = dict(message['content'], id=document_id, version_id=version_id)
                     self.documents[identity] = document
                     self.versions[version_id] = document
+                    self.ingest_messages[version_id] = json.loads(json.dumps(message))
                     self.events[record_key] = dict(document, delivered=False,
                                                    receipt_status='duplicate' if unchanged else 'accepted')
                 self.submissions.append(message)
@@ -219,6 +238,12 @@ def runtime(fixture, *, timeout=5):
         with requests.Session() as whale, requests.Session() as google:
             client = Client(Settings(DATASET, KEY, whale_source_platform=fixture.platform), session=whale)
             client.base_url = base
+            if fixture.platform == 'google_search':
+                from realtime.google_whale_readback import WhaleReadbackClient
+                session = Mock()
+                session.request.side_effect = lambda method, url, **kwargs: requests.request(
+                    method, base + urlsplit(url).path, **kwargs)
+                client.readback = WhaleReadbackClient('https://fixture.test', 'fixture-consumer', session=session)
             client.register()
             path = Path(directory) / 'journal'
 

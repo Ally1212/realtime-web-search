@@ -133,10 +133,11 @@ class SharedKeywordClient(BoundClient):
 class DirectTasks:
     lease_capacity = None
 
-    def __init__(self, base, collector, *, source, config=None, search=None):
+    def __init__(self, base, collector, *, source, config=None, search=None, readback=None):
         self.base, self.collector, self.source = base, collector, source
         self.platform = 'google_search' if source == 'google_web' else source
         self.config, self.search = config, search
+        self.readback = readback
         self.proxy_pool = ProxyPool(config) if config and config.default_proxy_profile != 'direct' else None
         self.keyword_renew_lock = threading.Lock()
         self.keyword_renew_after = {}
@@ -147,6 +148,8 @@ class DirectTasks:
                 from .middle_keyword_runtime import LINK_DISCOVERY_SCHEMA, web_link_discovery_enabled
                 if web_link_discovery_enabled():
                     db.execute(LINK_DISCOVERY_SCHEMA)
+                    from .web_discovery_completion import SCAN_PROGRESS_SCHEMA
+                    db.execute(SCAN_PROGRESS_SCHEMA)
 
     def save(self, state, status='running', *, reclaimed=False):
         with self.base.connect() as db:
@@ -620,7 +623,7 @@ class DirectTasks:
         journal = DirectJournal(self, state)
         with requests.Session() as session:
             runner = Runner(client, journal, SourceScanner(self.platform, session, defer_waits=True),
-                            defer_waits=True)
+                            defer_waits=True, readback=self.readback)
             if 'keyword' not in state or state.pop('keyword_claim_pending', False):
                 state['keyword'] = runner.start(state['task'])
             runner.scope(state['keyword']['task'])

@@ -1,3 +1,4 @@
+from copy import deepcopy
 import unittest
 from unittest.mock import Mock
 
@@ -17,6 +18,35 @@ def response(status, payload):
 
 
 class WhaleReadbackTests(unittest.TestCase):
+    def test_missing_batch_body_uses_only_the_requested_fixed_version_content(self):
+        documents = {'documents': [dict(document_id=TARGET.document_id, **self.document)]}
+        content = dict(document_id=TARGET.document_id, version_id=TARGET.version_id,
+                       body='Saved Google summary', body_format='plain', content_hash='hash-1')
+        self.session.request.side_effect = [response(200, documents), response(200, self.version),
+                                           response(200, {'content': content})]
+        result = self.client.read_pinned_many([TARGET], include_body=True)
+        self.assertEqual(result[0]['version']['body'], 'Saved Google summary')
+        requested = self.session.request.call_args
+        self.assertEqual(requested.args, ('GET',
+            'https://example.test/v1/documents/doc-1/content?version_id=version-2'))
+        self.assertFalse(requested.kwargs['allow_redirects'])
+
+    def test_missing_batch_body_preserves_permission_and_pinned_identity_failures(self):
+        documents = {'documents': [dict(document_id=TARGET.document_id, **self.document)]}
+        valid = dict(document_id=TARGET.document_id, version_id=TARGET.version_id,
+                     body='Saved summary', body_format='plain', content_hash='hash-1')
+        for status, content, code in (
+            (403, {}, 'not_authorized'),
+            (200, dict(valid, version_id='latest-version'), 'source_error'),
+            (200, dict(valid, document_id='other-document'), 'source_error'),
+            (200, dict(valid, content_hash='other-hash'), 'source_error'),
+            (200, dict(valid, body=None), 'source_error'),
+        ):
+            with self.subTest(status=status, code=code, content=content):
+                self.session.request.side_effect = [response(200, deepcopy(documents)),
+                    response(200, deepcopy(self.version)), response(status, {'content': content})]
+                self.assertEqual(self.client.read_pinned_many([TARGET], include_body=True), [{'error': code}])
+
     def setUp(self):
         self.session = Mock()
         self.client = WhaleReadbackClient(

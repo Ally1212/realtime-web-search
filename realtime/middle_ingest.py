@@ -295,6 +295,10 @@ class WhaleLinkClient:
             require_image_collection()
         types=[t for t in self.config.whale_supported_task_types if t in TASK_TYPES]
         capabilities = collector_capabilities(self.source)
+        if self.source in ('google_web', 'google_search') and 'keyword_search' in types:
+            from .web_discovery_snapshot import observation_snapshots_enabled
+            if observation_snapshots_enabled():
+                capabilities.append('metrics')
         platforms = list(dict.fromkeys((self.config.whale_source_platform, *self.additional_sources)))
         for source in self.additional_sources:
             capabilities = list(dict.fromkeys((*capabilities, *collector_capabilities(source))))

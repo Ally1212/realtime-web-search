@@ -338,6 +338,50 @@ class WhaleReadbackClient:
             outcomes.append(item)
         return outcomes
 
+    def read_observation_snapshot(self, target, message, *, snapshot_id=None):
+        from datetime import datetime, timedelta
+        from urllib.parse import urlencode
+        from .web_discovery_snapshot import snapshot_matches
+        if (target.source_platform != 'google_search' or message.get('dataset_id') != target.dataset_id
+                or message.get('source', {}).get('source_platform') != target.source_platform):
+            raise DomainError('invalid_argument', 'Observation message scope differs from its target')
+        outcome = self.read_pinned_many([target], include_body=True)[0]
+        if outcome.get('error'):
+            raise DomainError(outcome['error'], 'Pinned observation content is unavailable', 503)
+        version = outcome['version']
+        if version.get('body') != message['content'].get('body_text', ''):
+            raise DomainError('source_error', 'Pinned observation text differs', 503)
+        moment = datetime.fromisoformat(message['metrics']['snapshot_at'].replace('Z', '+00:00')).replace(microsecond=0)
+        query = dict(source_platform=target.source_platform, source_name=message['source']['source_name'],
+                     snapshot_from=moment.isoformat(), snapshot_to=(moment + timedelta(seconds=1)).isoformat(),
+                     limit=500)
+        snapshots, cursors = [], set()
+        for page_number in range(20):
+            response = self._request('GET', '/v1/snapshots?' + urlencode(query))
+            items = response.get('snapshots')
+            if not isinstance(items, list):
+                raise DomainError('source_error', 'Observation snapshot response is invalid', 503)
+            snapshots.extend(items)
+            cursor = response.get('next_cursor')
+            if not cursor:
+                break
+            if not isinstance(cursor, str) or cursor in cursors:
+                raise DomainError('source_error', 'Observation snapshot cursor repeated', 503)
+            cursors.add(cursor)
+            query['cursor'] = cursor
+        else:
+            raise DomainError('not_covered', 'Observation snapshot window exceeds read budget', 404)
+        matches = [item for item in snapshots if snapshot_matches(item, message, target.document_id,
+                                                                  target.version_id)
+                   and (snapshot_id is None or item['id'] == snapshot_id)]
+        if len(matches) != 1:
+            raise DomainError('not_covered' if not matches else 'source_error',
+                              'An exact immutable observation snapshot is required', 404)
+        snapshot = matches[0]
+        return dict(snapshot=snapshot, proof=dict(outcome['proof'], snapshot_id=snapshot['id'],
+                    snapshot_at=snapshot['snapshot_at'], snapshot_binding='full_observation_metrics',
+                    transport_payload_hash_present=bool(snapshot['payload_hash'])))
+
     def read_pairs(self, targets):
         """Read the exact pinned document/version pairs in input order."""
         documents, versions = self._read_batches(targets)
@@ -351,6 +395,22 @@ class WhaleReadbackClient:
             try:
                 document, version = self._batch_pair(target, documents, versions)
                 proof = self._proof(target, document, version)
+                if include_body:
+                    if 'body' not in version:
+                        response = self._request('GET',
+                            '/v1/documents/' + quote(target.document_id, safe='')
+                            + '/content?version_id=' + quote(target.version_id, safe=''))
+                        content = response.get('content')
+                        details = version['version']
+                        if (not isinstance(content, dict)
+                                or content.get('document_id') != target.document_id
+                                or content.get('version_id') != target.version_id
+                                or any(details.get(name) is not None and content.get(name) != details[name]
+                                       for name in ('content_hash', 'text_hash', 'body_format'))):
+                            raise DomainError('source_error', 'Pinned text content identity differs', 503)
+                        version = dict(version, body=content.get('body'))
+                    if not isinstance(version.get('body'), str):
+                        raise DomainError('source_error', 'Pinned text body is unavailable', 503)
                 outcomes.append(dict(proof=proof, version=version))
             except DomainError as error:
                 outcomes.append(dict(error=error.code))

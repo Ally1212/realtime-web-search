@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+from dataclasses import replace
 import json
 from pathlib import Path
 import sys
@@ -21,9 +22,20 @@ def export_rows(client, entries):
         payload = entry['expected_payload']
         if target.expected_platform_payload_hash != digest(payload):
             raise ValueError('manifest payload hash differs')
-        result = client.read_link_discovery(target, expected_payload=payload)
-        row = result['row']
-        identity = (row['scope'], row['identity'])
+        if entry.get('snapshot_id'):
+            message = entry['outbound_message']
+            if digest(message['content']['platform_payload']) != digest(payload):
+                raise ValueError('manifest observation differs from original message')
+            content_target = replace(target, expected_platform_payload_hash=None)
+            result = client.read_observation_snapshot(content_target, message, snapshot_id=entry['snapshot_id'])
+            snapshot = result['snapshot']
+            saved = snapshot['metrics']['platform_metrics']['searchflow_observation']['observation']
+            row = dict(saved, document_id=target.document_id, version_id=target.version_id,
+                       snapshot_id=snapshot['id'], snapshot_at=snapshot['snapshot_at'])
+        else:
+            result = client.read_link_discovery(target, expected_payload=payload)
+            row = result['row']
+        identity = ('snapshot', row['snapshot_id']) if entry.get('snapshot_id') else (row['scope'], row['identity'])
         if identity in identities:
             raise ValueError('manifest repeats a scoped link')
         identities.add(identity)

@@ -16,12 +16,17 @@ from time import monotonic, sleep, time
 import requests
 
 from .keyword_serp_snapshot import task_snapshot
-from .middle_ingest import WhaleLinkClient, ingest_batches, processing_receipts, receipt_query, retry_delay
+from .middle_ingest import WhaleLinkClient, canonical_hash, ingest_batches, processing_receipts, receipt_query, retry_delay
 from .middle_keyword import (
-    CAPABILITIES, CURSOR_PREFIX, IDENTIFIER, PLATFORM, PLATFORMS, TASK_TYPE, VALIDATION_DATASET, KeywordTask, KeywordTaskDeferred, KeywordTaskError,
-    build_message, read_news, scan, timestamp,
+    CURSOR_PREFIX, IDENTIFIER, PLATFORM, PLATFORMS, TASK_TYPE, VALIDATION_DATASET, KeywordTask, KeywordTaskDeferred, KeywordTaskError,
+    build_message, keyword_capabilities, read_news, scan, timestamp,
 )
 from .product import ProductError
+from .web_discovery_completion import (
+    PARTIAL_MESSAGE, SCAN_PROGRESS_SCHEMA, discovery_scan_state, partial_checkpoint,
+    partial_discovery_warnings, restore_discovery_snapshot,
+)
+from .web_discovery_delivery import observation_verified, verification_summary, verify_observations
 
 LOG = logging.getLogger(__name__)
 ADMITTED_STATUSES = ('queued', 'retrying', 'accepted', 'duplicate')
@@ -45,6 +50,7 @@ class Settings:
     whale_base_url: str = 'https://www.marsyoo.com'
     whale_source_platform: str = PLATFORM
     whale_agent_id: str = ''
+    consumer_key: str = field(default='', repr=False)
 
 
 class LeaseLost(RuntimeError):
@@ -55,6 +61,9 @@ class Client(WhaleLinkClient):
     def __init__(self, config, session=None):
         super().__init__(config, session=session)
         self.request_lock = threading.RLock()
+        from .google_whale_readback import WhaleReadbackClient
+        self.readback = (WhaleReadbackClient(self.base_url, config.consumer_key)
+                         if config.consumer_key else None)
         if self.base_url != config.whale_base_url:
             raise ValueError('keyword collector endpoint differs')
 
@@ -68,7 +77,7 @@ class Client(WhaleLinkClient):
         response = self.post('/v1/collectors/register', dict(
             name='SearchFlow Keyword Monitor', agent_type=self.config.whale_source_platform, runtime='python',
             version='keyword-monitor-3', supported_platforms=[self.config.whale_source_platform], supported_task_types=[TASK_TYPE],
-            declared_capabilities=list(CAPABILITIES), max_concurrency=1, current_load=0,
+            declared_capabilities=list(keyword_capabilities(self.config.whale_source_platform)), max_concurrency=1, current_load=0,
             metadata={'mode': 'keyword_monitoring'},
         ))
         agent_id = response.get('agent_id') or (response.get('agent') or {}).get('id')
@@ -102,7 +111,7 @@ class Client(WhaleLinkClient):
     def claim(self):
         response = self.post('/v1/collection/tasks/claim', dict(
             agent_id=self.agent_id, supported_platforms=[self.config.whale_source_platform], supported_dataset_ids=[self.config.whale_dataset_id],
-            supported_task_types=[TASK_TYPE], declared_capabilities=list(CAPABILITIES), limit=1,
+            supported_task_types=[TASK_TYPE], declared_capabilities=list(keyword_capabilities(self.config.whale_source_platform)), limit=1,
         ))
         tasks = response.get('tasks')
         if not isinstance(tasks, list) or len(tasks) > 1:
@@ -136,6 +145,7 @@ class Journal:
             ON keyword_tasks(status) WHERE status = 'active'""")
         if web_link_discovery_enabled():
             db.execute(LINK_DISCOVERY_SCHEMA)
+            db.execute(SCAN_PROGRESS_SCHEMA)
 
     def active(self):
         row = self.db.execute("SELECT state FROM keyword_tasks WHERE status = 'active'").fetchone()
@@ -178,6 +188,18 @@ class Journal:
             f'''SELECT identity FROM sf_web_discovery_deliveries
                 WHERE scope=? AND task_id<>? AND identity IN ({placeholders})''',
             (task.scope, task.task_id, *identities))}
+
+    def discovery_scan(self, task):
+        row = self.db.execute('SELECT state FROM sf_web_discovery_scans WHERE scope=? AND cursor=?',
+                              (task.scope, task.cursor)).fetchone()
+        state = json.loads(row[0]) if row else None
+        return state if state and state.get('resumable') and not self.succeeded(state['source_task_id']) else None
+
+    def save_discovery_scan(self, task, state):
+        with self.db:
+            self.db.execute('''INSERT INTO sf_web_discovery_scans VALUES (?, ?, ?)
+                ON CONFLICT(scope) DO UPDATE SET cursor=excluded.cursor, state=excluded.state''',
+                            (task.scope, task.cursor, json.dumps(discovery_scan_state(state))))
 
     def record_links(self, task, identities):
         with self.db:
@@ -247,6 +269,19 @@ class DirectJournal(Journal):
                    WHERE scope=%s AND task_id<>%s AND identity=ANY(%s)''',
                 (task.scope, task.task_id, list(identities)))}
 
+    def discovery_scan(self, task):
+        with self.direct.base.connect() as db:
+            row = db.execute('SELECT state FROM sf_web_discovery_scans WHERE scope=%s AND cursor=%s',
+                             (task.scope, task.cursor)).fetchone()
+        state = json.loads(row['state']) if row else None
+        return state if state and state.get('resumable') and not self.succeeded(state['source_task_id']) else None
+
+    def save_discovery_scan(self, task, state):
+        with self.direct.base.connect() as db:
+            db.execute('''INSERT INTO sf_web_discovery_scans VALUES (%s, %s, %s)
+                ON CONFLICT(scope) DO UPDATE SET cursor=excluded.cursor, state=excluded.state''',
+                       (task.scope, task.cursor, json.dumps(discovery_scan_state(state))))
+
     def record_links(self, task, identities):
         if identities:
             with self.direct.base.connect() as db:
@@ -257,7 +292,8 @@ class DirectJournal(Journal):
 
 
 class Runner:
-    def __init__(self, client, journal, fetch, *, persistence_timeout=None, wait=sleep, defer_waits=False):
+    def __init__(self, client, journal, fetch, *, persistence_timeout=None, wait=sleep, defer_waits=False,
+                 readback=None):
         self.client = client
         self.journal = journal
         self.fetch = fetch
@@ -265,6 +301,7 @@ class Runner:
         self.wait = wait
         self.defer_waits = defer_waits
         self.web_discovery_enabled = web_link_discovery_enabled()
+        self.readback = readback if readback is not None else getattr(client, 'readback', None)
 
     def scope(self, task):
         if (not isinstance(task, dict) or not isinstance(task.get('id'), str)
@@ -302,7 +339,12 @@ class Runner:
         task = KeywordTask.parse(state['task'])
         if task.link_discovery and not self.web_discovery_enabled:
             raise KeywordTaskError('web_link_discovery_disabled')
+        if task.link_discovery and self.readback is None:
+            raise KeywordTaskError('keyword_discovery_readback_unconfigured')
         consumed, pending = self.journal.continuation(task)
+        prior = self.journal.get(task.cursor.removeprefix(CURSOR_PREFIX)) if task.link_discovery and task.cursor else None
+        if prior and prior.get('web_discovery_partial') and pending:
+            restore_discovery_snapshot(state, prior)
         if task.link_discovery and pending:
             prior_id = task.cursor.removeprefix(CURSOR_PREFIX)
             prior = self.journal.get(prior_id)
@@ -311,6 +353,13 @@ class Runner:
             state['web_window_coverage'] = dict(prior['web_window_coverage'])
             items = []
         else:
+            progress = self.journal.discovery_scan(task) if task.link_discovery else None
+            if progress:
+                restore_discovery_snapshot(state, progress)
+                state['web_discovery_resumed_from'] = progress['source_task_id']
+            elif prior and prior.get('web_discovery_partial'):
+                restore_discovery_snapshot(state, prior)
+                state['web_discovery_resumed_from'] = prior['task']['id']
             items = (self.fetch.scan(task, pulse, consumed, state, self.journal.save)
                      if hasattr(self.fetch, 'scan') else scan(task, self.fetch, pulse, consumed))
         candidates = {item['identity']: item for item in pending}
@@ -335,8 +384,15 @@ class Runner:
                 rows.append(prior_rows[identity])
                 continue
             message = build_message(item, task, self.client.config.whale_dataset_id, self.client.agent_id)
+            if task.link_discovery:
+                from .web_discovery_snapshot import observation_snapshots_enabled, with_observation_snapshot
+                if observation_snapshots_enabled():
+                    message = with_observation_snapshot(message)
+            if 'body' in task.required_capabilities and 'body' not in message['provided_capabilities']:
+                raise KeywordTaskError('keyword_body_missing', retry=True)
             rows.append(dict(identity=identity, payload=message, dataset_id=message['dataset_id'],
-                             record_key=message['source']['source_record_key']))
+                             record_key=message['source']['source_record_key'],
+                             outbound_message_hash=canonical_hash(message)))
         state.update(scope=task.scope, rows=rows)
         if task.link_discovery:
             state['link_discovery'] = True
@@ -346,7 +402,10 @@ class Runner:
                 state['maps_partial_items'] = items
             else:
                 state.pop('maps_partial_items', None)
-        if not (state.get('web_window_error') or state.get('window_error')):
+        partial_delivery = partial_checkpoint(state, task, pending)
+        if task.link_discovery:
+            self.journal.save_discovery_scan(task, state)
+        if not partial_delivery and not (state.get('web_window_error') or state.get('window_error')):
             cursor, watermark = '', task.until
             if pending:
                 cursor = CURSOR_PREFIX + task.task_id
@@ -363,6 +422,9 @@ class Runner:
     def submit(self, state, rows, pulse):
         pulse()
         for row in rows:
+            actual_hash = canonical_hash(row['payload'])
+            if state.get('link_discovery') and row.setdefault('outbound_message_hash', actual_hash) != actual_hash:
+                raise KeywordTaskError('keyword_discovery_outbound_message_changed')
             row['submitted'] = True
         self.journal.save(state)
         try:
@@ -481,6 +543,9 @@ class Runner:
             self.journal.save(state)
         if 'failure' in state:
             return self.report_failure(state, pulse)
+        if state.get('link_discovery') and state.get('rows') and not all(
+                observation_verified(row) for row in state['rows']):
+            state.pop('completion', None)
         if 'completion' not in state:
             try:
                 if 'rows' not in state or state.get('web_replan'):
@@ -489,10 +554,13 @@ class Runner:
                     raise KeywordTaskError('web_link_discovery_disabled')
                 self.persist(state, pulse)
                 if state.get('link_discovery'):
+                    verify_observations(state, self.readback, self.journal.save, pulse)
                     self.journal.record_links(KeywordTask.parse(state['task']),
                                               [row['identity'] for row in state['rows']])
                 window_error = state.get('web_window_error') or state.get('window_error')
-                if window_error:
+                if window_error and not (state.get('web_discovery_partial') and state.get('rows')
+                                         and partial_discovery_warnings(state)
+                                         and all(self.confirmed(row) for row in state['rows'])):
                     from .middle_maps_keyword import visible_coverage_warnings
                     warnings = visible_coverage_warnings(state)
                     rows = state.get('rows', [])
@@ -524,12 +592,18 @@ class Runner:
             if state.get('maps_visible_warnings'):
                 from .middle_maps_keyword import VISIBLE_COMPLETION_MESSAGE
                 state['completion']['message'] = VISIBLE_COMPLETION_MESSAGE
+            if state.get('web_discovery_partial'):
+                state['completion']['message'] = PARTIAL_MESSAGE
             self.journal.save(state)
         pulse()
         response = self.client.task_post(task_id, 'complete', state['completion'])
         completed = response.get('task') or {}
         if completed.get('id') != task_id or completed.get('status') != 'succeeded':
             raise ValueError('keyword completion was not confirmed')
+        if state.get('link_discovery'):
+            state['delivery_evidence'] = [dict(payload=row['payload'], receipt=row['receipt'],
+                outbound_message_hash=row['outbound_message_hash'], verification=row['verification'])
+                for row in state.get('rows', [])]
         state['receipts'] = [row['receipt'] for row in state.pop('rows', [])] or state.get('receipts', [])
         self.journal.save(state, 'succeeded')
         LOG.info('keyword task completed task=%s window=%s/%s collected=%d ingested=%d duplicate=%d watermark=%s',
@@ -539,11 +613,12 @@ class Runner:
 
     def result(self, state):
         rows = state.get('rows', [])
-        confirmed = [row for row in rows if self.confirmed(row)]
+        persisted = [row for row in rows if self.confirmed(row)]
+        confirmed = [row for row in persisted if not state.get('link_discovery') or observation_verified(row)]
         versions = dict.fromkeys((row['receipt']['document_id'], row['receipt']['version_id'])
                                  for row in confirmed)
         ingested = sum(row.get('submitted', False) and row['receipt']['status'] == 'accepted'
-                       for row in confirmed)
+                       for row in persisted)
         partial = bool(state.get('maps_visible_warnings')) or bool(confirmed) and bool(
             state.get('failure') or state.get('web_window_error')
             or state.get('window_error') or len(confirmed) < len(rows))
@@ -551,7 +626,7 @@ class Runner:
                       document_versions=[dict(document_id=identity, version_id=version)
                                          for identity, version in versions],
                       collected_count=len(rows), ingested_count=ingested,
-                      duplicate_count=len(confirmed) - ingested, partial=partial,
+                      duplicate_count=len(persisted) - ingested, partial=partial,
                       delivery_status='partial' if partial else 'complete' if confirmed else 'none')
         snapshot = task_snapshot(state)
         if snapshot is not None:
@@ -562,7 +637,21 @@ class Runner:
                 snapshot_task_id=state.get('discovery_snapshot_task_id', state['task']['id']),
                 reused_snapshot=state.get('discovery_reused_snapshot', False),
                 pending_count=len(state.get('pending_items', [])),
-                deduplication_scope=state['scope'], watermark_basis='schedule_until')
+                deduplication_scope=state['scope'], watermark_basis='schedule_until',
+                verification=verification_summary(rows))
+            result['link_discovery']['observation_snapshots'] = [
+                dict(document_id=row['receipt']['document_id'], version_id=row['receipt']['version_id'],
+                     snapshot_id=row['verification']['snapshot_id'], snapshot_at=row['verification']['snapshot_at'])
+                for row in confirmed if row.get('verification', {}).get('snapshot_id')]
+            if state.get('web_discovery_resumed_from'):
+                result['link_discovery']['resumed_from_task_id'] = state['web_discovery_resumed_from']
+            if state.get('web_discovery_partial'):
+                result['link_discovery'].update(scan_resume_pending=True, watermark_basis='unchanged_coverage_watermark')
+                result.update(partial=bool(confirmed), delivery_status='partial' if confirmed else 'none',
+                              completion_scope='visible_results',
+                              scope_complete=False, checkpoint_advanced=False,
+                              coverage_warnings=state['web_discovery_warnings'],
+                              message=PARTIAL_MESSAGE if confirmed else '搜索页未完整，交付尚未确认。')
         if 'maps_coverage' in state:
             result['maps_review_coverage'] = state['maps_coverage']
         if state.get('maps_visible_warnings'):
@@ -622,7 +711,15 @@ def settings():
         raise ValueError('keyword mode and dataset differ')
     if platform not in PLATFORMS:
         raise ValueError('unsupported keyword platform')
-    return Settings(dataset, key, whale_source_platform=platform)
+    consumer_key = ''
+    if consumer_file := os.environ.get('MARSYOO_KEYWORD_CONSUMER_KEY_FILE'):
+        path = Path(consumer_file)
+        if not path.is_file() or path.stat().st_mode & 0o077:
+            raise ValueError('keyword Consumer Key file must be private')
+        consumer_key = path.read_text().strip()
+        if not consumer_key or consumer_key == key:
+            raise ValueError('keyword Consumer Key must be separate from Collector Key')
+    return Settings(dataset, key, whale_source_platform=platform, consumer_key=consumer_key)
 
 
 def main():
