@@ -132,6 +132,7 @@ class SharedKeywordClient(BoundClient):
 
 class DirectTasks:
     lease_capacity = None
+    report_collector_heartbeat = True
 
     def __init__(self, base, collector, *, source, config=None, search=None, readback=None):
         self.base, self.collector, self.source = base, collector, source
@@ -510,7 +511,7 @@ class DirectTasks:
             def heartbeat():
                 while not stopped.wait(10):
                     try:
-                        if self.lease_capacity is None:
+                        if self.lease_capacity is None and self.report_collector_heartbeat:
                             self.collector.heartbeat(1)
                         self.pulse(state)
                     except Exception as exc:

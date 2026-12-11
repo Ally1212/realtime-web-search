@@ -937,8 +937,12 @@ class LiveRunner:
             self.save(job, state)
             return True
 
-    def advance(self, job, *, admission_only=False, defer_readback=False, prepare_only=False, owned_only=False):
+    def advance(self, job, *, admission_only=False, defer_readback=False, prepare_only=False, owned_only=False,
+                parallel=False):
         state = job['response'] or {}
+        if parallel:
+            owned_only = True
+            admission_only = not state.get('middle_query_id')
         if state.get('stage') == 'readback_pending' and job['status'] != 'cancelled':
             if not defer_readback:
                 self.finish_readback(job, state)
@@ -997,7 +1001,7 @@ class LiveRunner:
                 state.update(credit_reservation='not_requested', stage='proxy_pool_unavailable')
                 self.store.finish(job['id'], 'failed', state, 'proxy_pool_unavailable')
                 return
-            if not prepare_only and self.lease_capacity is None:
+            if not (prepare_only or owned_only) and self.lease_capacity is None:
                 self.collector.register()
             p = {k:v for k,v in job['parameters'].items() if k in ('query','source','region','language','trends_mode','trends_time_range','max_items')}
             website_web = p.get('source') == 'google_web' and job.get('queue_expires_at')
@@ -1329,6 +1333,18 @@ class LiveRunner:
                 from .google_serp_egress import exit_inventory
                 inventory_context.enter_context(exit_inventory(self.proxy_pool, 'private'))
             runners, dispatch = self.source_runners()
+            if self.source in ('google_news', 'google_trends'):
+                slots = Path(f'/app/state/{self.source}-live-collection-slots')
+                feed_lanes = int(slots.read_text().strip()) if slots.exists() else 1
+                if not 1 <= feed_lanes <= 100:
+                    raise ValueError('Invalid feed live collection slot count')
+                if feed_lanes > 1:
+                    if len(dispatch) != 1 or self.config.whale_supported_task_types != ('live_query',):
+                        raise ValueError('Parallel feed collection requires a dedicated live runner')
+                    from .feed_live_pool import FeedLivePool
+
+                    FeedLivePool(self, self.direct, feed_lanes).run()
+                    return
             maps = maps_scheduler = maps_tick = None
             if 'google_maps' in dispatch and getattr(self, 'live_enabled', True):
                 maps = self.attach_maps(dispatch.pop('google_maps'), inventory_context)
