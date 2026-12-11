@@ -9,10 +9,10 @@ import unittest
 from unittest.mock import Mock, patch
 
 from realtime.middle_ingest import canonical_hash
-from realtime.middle_keyword import KeywordTask, build_message
-from realtime.middle_keyword_runtime import Runner, settings
+from realtime.middle_keyword import KeywordTask, KeywordTaskError, build_message
+from realtime.middle_keyword_runtime import settings
 from realtime.google_domain import DomainError
-from realtime.web_discovery_delivery import observation_verified, verification_summary
+from realtime.web_discovery_delivery import observation_verified, verification_summary, verify_observations
 from scripts.export_web_link_discovery import export_rows, write_exports
 from tests.search_database_fixture import SearchDatabaseFixture
 from tests.test_middle_keyword import AGENT, DATASET, Fixture, runtime, task
@@ -107,10 +107,10 @@ class WebDiscoveryDeliveryTests(unittest.TestCase):
             self.assertEqual(len(fixture.versions), 2)
             self.assertIn(second_task['id'], fixture.completed)
             proof = second['completion']['result']['link_discovery']['verification']
-            self.assertEqual(proof['observation_matched_count'], 1)
-            self.assertEqual(proof['content_matched_count'], 1)
+            self.assertEqual(proof['observation_matched_count'], 0)
+            self.assertEqual(proof['content_matched_count'], 0)
             self.assertEqual(proof['receipt_saved_count'], 1)
-            self.assertTrue(second['delivery_evidence'][0]['verification']['observation_match'])
+            self.assertEqual(second['delivery_evidence'][0]['verification'], {})
             self.assertEqual(second['delivery_evidence'][0]['outbound_message_hash'],
                              canonical_hash(fixture.submissions[-1]))
             self.assertEqual(second['delivery_evidence'][0]['payload'], fixture.submissions[-1])
@@ -134,7 +134,7 @@ class WebDiscoveryDeliveryTests(unittest.TestCase):
                     self.assertEqual([row['snippet'] for row in csv.DictReader(exported)],
                                      ['First summary', 'Changed summary'])
 
-    def test_metadata_only_new_event_reusing_old_version_is_not_complete(self):
+    def test_receipt_completes_when_metadata_only_event_reuses_old_version(self):
         fixture = ContentVersionFixture([])
         with patch.dict(os.environ, SEARCHFLOW_WEB_LINK_DISCOVERY_ENABLED='1'), runtime(fixture) as (runner, _, __):
             self.run_round(runner, fixture, discovery_task('same-first'), observation())
@@ -142,35 +142,35 @@ class WebDiscoveryDeliveryTests(unittest.TestCase):
             state = self.run_round(runner, fixture, incoming, observation())
             self.assertEqual(len(fixture.documents), 1)
             self.assertEqual(len(fixture.versions), 1)
-            self.assertNotIn(incoming['id'], fixture.completed)
-            failure = fixture.failures[incoming['id']]
-            self.assertEqual(failure['message'], 'keyword_discovery_version_mismatch')
-            verification = failure['result']['link_discovery']['verification']
+            result = fixture.completed[incoming['id']]['result']
+            verification = result['link_discovery']['verification']
             self.assertEqual(verification['receipt_saved_count'], 1)
-            self.assertEqual(verification['content_matched_count'], 1)
             self.assertEqual(verification['observation_matched_count'], 0)
-            self.assertEqual(failure['result']['delivery_status'], 'none')
-            self.assertEqual(failure['result']['ingested_count'], 1)
-            self.assertNotIn(observation()['identity'], runner.journal.delivered_links(
+            self.assertEqual(result['delivery_status'], 'complete')
+            self.assertEqual(result['ingested_count'], 1)
+            self.assertIn(observation()['identity'], runner.journal.delivered_links(
                 KeywordTask.parse(dict(incoming, id='later-round')), [observation()['identity']]))
-            self.assertIn('rows', state)
+            with self.assertRaisesRegex(KeywordTaskError, 'keyword_discovery_version_mismatch'):
+                verify_observations({'rows': state['delivery_evidence']}, runner.readback, Mock(), Mock())
 
-    def test_missing_reader_cannot_complete_or_mark_links_delivered(self):
+    def test_final_receipt_completes_without_reader(self):
         fixture = ContentVersionFixture([])
         with patch.dict(os.environ, SEARCHFLOW_WEB_LINK_DISCOVERY_ENABLED='1'), runtime(fixture) as (runner, _, __):
             runner.readback = None
             incoming = discovery_task('no-reader')
             self.run_round(runner, fixture, incoming, observation())
-            self.assertNotIn(incoming['id'], fixture.completed)
-            self.assertEqual(fixture.failures[incoming['id']]['message'], 'keyword_discovery_readback_unconfigured')
-            runner.fetch.scan.assert_not_called()
-            self.assertEqual(fixture.submissions, [])
+            result = fixture.completed[incoming['id']]['result']
+            self.assertEqual(result['link_discovery']['completion_basis'], 'final_ingest_receipt')
+            self.assertEqual(result['link_discovery']['verification']['observation_matched_count'], 0)
+            runner.fetch.scan.assert_called_once()
+            self.assertEqual(len(fixture.submissions), 1)
 
     def test_proof_cannot_be_reused_for_changed_message_or_receipt(self):
         fixture = ContentVersionFixture([])
         with patch.dict(os.environ, SEARCHFLOW_WEB_LINK_DISCOVERY_ENABLED='1'), runtime(fixture) as (runner, _, __):
             state = self.run_round(runner, fixture, discovery_task('proof-binding'), observation())
             original = state['delivery_evidence'][0]
+            verify_observations({'rows': [original]}, runner.readback, Mock(), Mock())
             self.assertTrue(observation_verified(original))
             for field in ('message', 'receipt', 'status'):
                 row = deepcopy(original)
@@ -229,31 +229,25 @@ class WebDiscoveryDeliveryTests(unittest.TestCase):
                     runner.readback.read_pinned_many = corrupt
                     incoming = discovery_task('mismatch-' + field)
                     state = self.run_round(runner, fixture, incoming, observation())
-                    self.assertNotIn(incoming['id'], fixture.completed)
-                    self.assertFalse(state['rows'][0]['verification']['observation_match'])
-                    self.assertEqual(fixture.failures[incoming['id']]['message'], 'keyword_discovery_version_mismatch')
+                    self.assertIn(incoming['id'], fixture.completed)
+                    evidence = state['delivery_evidence']
+                    with self.assertRaisesRegex(KeywordTaskError, 'keyword_discovery_version_mismatch'):
+                        verify_observations({'rows': evidence}, runner.readback, Mock(), Mock())
+                    self.assertFalse(evidence[0]['verification']['observation_match'])
 
-    def test_readback_timeout_resumes_exact_saved_message_without_recollecting_or_resubmitting(self):
+    def test_consumer_timeout_leaves_receipt_completion_available(self):
         fixture = ContentVersionFixture([])
         with patch.dict(os.environ, SEARCHFLOW_WEB_LINK_DISCOVERY_ENABLED='1'), runtime(fixture) as (runner, _, __):
-            reader = runner.readback
             runner.readback = Mock()
             runner.readback.read_pinned_many.side_effect = DomainError('source_error', 'timeout', 503)
             incoming = discovery_task('retry-readback')
-            original = self.run_round(runner, fixture, incoming, observation())
-            self.assertNotIn(incoming['id'], fixture.completed)
-            self.assertTrue(fixture.failures[incoming['id']]['retry'])
-            outbound = deepcopy(original['rows'][0]['payload'])
-            fixture.tasks.append(incoming)
-            restarted = Runner(runner.client, runner.journal, runner.fetch, wait=lambda seconds: None,
-                               readback=reader)
-            runner.fetch.scan.reset_mock()
-            restarted.tick()
-            runner.fetch.scan.assert_not_called()
-            self.assertEqual(len(fixture.submissions), 1)
-            final = runner.journal.get(incoming['id'])
-            self.assertEqual(final['delivery_evidence'][0]['payload'], outbound)
+            state = self.run_round(runner, fixture, incoming, observation())
             self.assertIn(incoming['id'], fixture.completed)
+            runner.readback.read_pinned_many.assert_not_called()
+            self.assertEqual(len(fixture.submissions), 1)
+            with self.assertRaisesRegex(KeywordTaskError, 'keyword_discovery_readback_source_error') as error:
+                verify_observations({'rows': state['delivery_evidence']}, runner.readback, Mock(), Mock())
+            self.assertTrue(error.exception.retry)
 
     def test_same_event_replay_keeps_original_message_and_version(self):
         fixture = ContentVersionFixture([])
@@ -290,7 +284,7 @@ class WebDiscoveryDeliveryTests(unittest.TestCase):
 
 @unittest.skipUnless(os.getenv('TEST_DATABASE_URL'), 'isolated PostgreSQL required')
 class DirectWebDiscoveryDeliveryTests(SearchDatabaseFixture, unittest.TestCase):
-    def test_original_dispatch_persists_pinned_proof_and_outbound_message_in_postgres(self):
+    def test_original_dispatch_persists_final_receipt_and_outbound_message_in_postgres(self):
         from realtime.middle_direct import DirectTasks
         from realtime.middle_keyword_runtime import DirectJournal
         fixture = ContentVersionFixture([])
@@ -324,7 +318,7 @@ class DirectWebDiscoveryDeliveryTests(SearchDatabaseFixture, unittest.TestCase):
             journal = DirectJournal(reopened, {})
             state = journal.get(incoming['id'])
             self.assertIn(incoming['id'], fixture.completed, (fixture.failures, state))
-            self.assertTrue(state['delivery_evidence'][0]['verification']['observation_match'])
+            self.assertEqual(state['delivery_evidence'][0]['verification'], {})
             self.assertEqual(state['delivery_evidence'][0]['payload'], fixture.submissions[0])
             self.assertEqual(journal.delivered_links(KeywordTask.parse(dict(incoming, id='later-round')),
                 [observation()['identity']]), {observation()['identity']})

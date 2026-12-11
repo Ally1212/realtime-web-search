@@ -40,7 +40,7 @@ WEB_PAGE_REQUEST_RETRIES = 2
 WEB_CAPTCHA_MAX_DELAY_SECONDS = 1800
 WEB_WAIT_PULSE_SECONDS = 10
 WEB_SCAN_BUDGET_SECONDS = 900
-WEB_TARGET_FOLLOWUP_DELAY = 180
+WEB_TARGET_RETRY_BUDGET = 5
 WEB_QUERY_VERSION = 'plain-keyword-v2'
 WEB_PROXY_RETRY_TASK = Path('/app/state/web-proxy-retry-task-id')
 NEWS_WINDOW_REQUEST_LIMIT = 64
@@ -89,11 +89,13 @@ def matches(term, text):
 
 
 class SourceScanner:
-    def __init__(self, platform, session, *, wait=time.sleep, defer_waits=False):
+    def __init__(self, platform, session, *, wait=time.sleep, defer_waits=False, quantity_first=False):
         self.platform = platform
         self.session = session
         self.wait = wait
         self.defer_waits = defer_waits
+        self.quantity_first = quantity_first
+        self.delivered_links = lambda identities: set()
 
     def scan(self, task, pulse, consumed, state, save):
         if self.platform == 'google_maps':
@@ -468,6 +470,8 @@ class SourceScanner:
         discovery.continuous_web_proxy_retry = self.defer_waits and continuous_web_proxy_retry(source_claim)
         discovery.transport.google_goto_wait_limit_seconds = 25
         discovery.transport.capture_keyword_observations = True
+        quantity_first = task.link_discovery and self.quantity_first
+        discovery.transport.defer_keyword_wrappers = quantity_first
         rows = {}
         try:
             with renewed(pulse) as healthy:
@@ -502,6 +506,7 @@ class SourceScanner:
                 page_error = 'google_search_page_unconfirmed' if skipped else None
                 page_retry = True
                 stop_requests = False
+                state.pop('web_stop_reason', None)
                 for term in task.terms:
                     rows[term] = []
                     for page in range(1, PAGE_LIMIT + 1):
@@ -523,15 +528,22 @@ class SourceScanner:
                                 continue
                             state.setdefault('web_pages', {})[key] = results
                             save(state)
-                            if self.defer_waits and (page < PAGE_LIMIT or term != task.terms[-1]):
+                            if self.defer_waits and not quantity_first and (
+                                    page < PAGE_LIMIT or term != task.terms[-1]):
                                 raise KeywordTaskDeferred(time.time())
                         rows[term].extend(dict(result, link=result.get('target_url', result.get('link')),
                                                first_observed_at=state.get('web_page_times', {}).get(key))
                                           for result in results)
+                        if quantity_first and self.web_quantity_met(task, rows, consumed):
+                            state['web_stop_reason'] = 'max_items_reached'
+                            break
+                    if state.get('web_stop_reason') == 'max_items_reached':
+                        break
                 self.reuse_wrapped_targets(rows)
-                self.retry_wrapped_targets(discovery, rows, state, save, pulse)
-                if not page_error and task.link_discovery:
-                    self.followup_wrapped_targets(discovery, rows, state, save, pulse)
+                if not quantity_first or (
+                        state.get('web_stop_reason') != 'max_items_reached' and not self.web_quantity_met(task, rows, consumed)):
+                    self.retry_wrapped_targets(discovery, rows, state, save, pulse,
+                                               budget_limit=WEB_TARGET_RETRY_BUDGET if task.link_discovery else 60)
                 if not task.link_discovery:
                     unchecked = self.web_publications(rows, state, save, pulse,
                                                       window=(timestamp(task.since), timestamp(task.until)))
@@ -557,6 +569,14 @@ class SourceScanner:
                 coverage = state['web_window_coverage']
                 coverage['snapshot_complete'] = coverage.pop('window_complete')
                 coverage['time_basis'] = 'scheduled_serp_snapshot'
+                if quantity_first:
+                    coverage['snapshot_complete'] = coverage['missing_pages'] == 0 and not state['web_window_error']
+                    if state.get('web_stop_reason') != 'max_items_reached':
+                        if self.web_quantity_met(task, rows, consumed):
+                            state['web_stop_reason'] = 'max_items_reached'
+                        else:
+                            state['web_stop_reason'] = 'upstream_blocked' if page_error else (
+                                'unresolved_targets' if unverified else 'page_budget_exhausted')
             return items
         finally:
             discovery.close()
@@ -748,8 +768,7 @@ class SourceScanner:
         failures[key] = failure
         save(state)
 
-    @staticmethod
-    def discovered_links(task, rows, unverified):
+    def discovered_links(self, task, rows, unverified):
         found = {}
         for term, observations in rows.items():
             for item in observations:
@@ -760,6 +779,11 @@ class SourceScanner:
                 if 'title' in task.required_capabilities and not item.get('title'):
                     unverified.append('title_missing')
                     continue
+                if self.quantity_first and 'body' in task.required_capabilities:
+                    snippet = item.get('snippet')
+                    if not isinstance(snippet, str) or not snippet.strip():
+                        unverified.append('body_missing')
+                        continue
                 try:
                     observed_at = timestamp(item.get('first_observed_at'))
                 except (ValueError, OverflowError):
@@ -771,12 +795,16 @@ class SourceScanner:
                     found[identity] = dict(item, identity=identity, canonical_url=canonical_url, matched_term=term)
         return list(found.values())
 
+    def web_quantity_met(self, task, rows, consumed):
+        identities = {item['identity'] for item in self.discovered_links(task, rows, [])} - consumed
+        return len(identities) >= task.max_items and len(
+            identities - self.delivered_links(identities)) >= task.max_items
+
     @staticmethod
-    def retry_wrapped_targets(discovery, rows, state, save, pulse, *,
-                              attempt_key='web_target_retry_attempted'):
+    def retry_wrapped_targets(discovery, rows, state, save, pulse, *, budget_limit=60):
         from .discovery import GoogleBlocked
         verified = state.get('web_target_resolutions', {})
-        attempted = set(state.get(attempt_key, ()))
+        attempted = set(state.get('web_target_retry_attempted', ()))
         pending = {}
         for items in rows.values():
             for item in items:
@@ -796,7 +824,7 @@ class SourceScanner:
             except GoogleBlocked:
                 pass
             else:
-                budget = 60 if cutoff is None else min(60, cutoff - time.time())
+                budget = budget_limit if cutoff is None else min(budget_limit, cutoff - time.time())
                 if budget <= 0:
                     return
                 deadline = time.monotonic() + budget
@@ -806,34 +834,14 @@ class SourceScanner:
                 verified.update({wrapper: public_fields(target) for wrapper, target in resolved.items()
                                  if wrapper in pending and target and public_serp_url(target)})
                 state['web_target_resolutions'] = verified
-                state[attempt_key] = sorted(attempted.union(pending))
+                state['web_target_retry_attempted'] = sorted(attempted.union(pending))
         for items in [*rows.values(), *state.get('web_pages', {}).values()]:
             for item in items:
                 target = verified.get(item.get('observed_url'))
                 if not item.get('target_url') and target:
                     item.update(link=target, target_url=target, resolution_status='resolved')
-        if verified or attempt_key in state:
+        if verified or 'web_target_retry_attempted' in state:
             save(state)
-
-    def followup_wrapped_targets(self, discovery, rows, state, save, pulse):
-        attempted = set(state.get('web_target_retry_attempted', ()))
-        if not any(not item.get('link') and item.get('observed_url') in attempted
-                   for items in rows.values() for item in items):
-            return
-        if 'web_target_followup_at' not in state:
-            state['web_target_followup_at'] = time.time() + WEB_TARGET_FOLLOWUP_DELAY
-            save(state)
-        retry_at = state['web_target_followup_at']
-        cutoff = discovery.live_collection_stop_at
-        if cutoff is not None and retry_at >= cutoff:
-            return
-        while (remaining := retry_at - time.time()) > 0:
-            pulse()
-            if self.defer_waits:
-                raise KeywordTaskDeferred(retry_at)
-            self.wait(min(remaining, WEB_WAIT_PULSE_SECONDS))
-        self.retry_wrapped_targets(discovery, rows, state, save, pulse,
-                                   attempt_key='web_target_followup_attempted')
 
     @staticmethod
     def reuse_wrapped_targets(rows):

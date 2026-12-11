@@ -26,7 +26,7 @@ from .web_discovery_completion import (
     PARTIAL_MESSAGE, SCAN_PROGRESS_SCHEMA, discovery_scan_state, partial_checkpoint,
     partial_discovery_warnings, restore_discovery_snapshot,
 )
-from .web_discovery_delivery import observation_verified, verification_summary, verify_observations
+from .web_discovery_delivery import verification_summary
 
 LOG = logging.getLogger(__name__)
 ADMITTED_STATUSES = ('queued', 'retrying', 'accepted', 'duplicate')
@@ -339,15 +339,18 @@ class Runner:
         task = KeywordTask.parse(state['task'])
         if task.link_discovery and not self.web_discovery_enabled:
             raise KeywordTaskError('web_link_discovery_disabled')
-        if task.link_discovery and self.readback is None:
-            raise KeywordTaskError('keyword_discovery_readback_unconfigured')
         consumed, pending = self.journal.continuation(task)
+        if task.link_discovery and getattr(self.fetch, 'quantity_first', False) is True:
+            state['web_quantity_policy'] = True
+            self.fetch.delivered_links = lambda identities: self.journal.delivered_links(task, identities)
         prior = self.journal.get(task.cursor.removeprefix(CURSOR_PREFIX)) if task.link_discovery and task.cursor else None
-        if prior and prior.get('web_discovery_partial') and pending:
-            restore_discovery_snapshot(state, prior)
+        resume_prior = prior and (prior.get('web_discovery_partial') or prior.get('web_quantity_policy')
+                                 and prior.get('web_window_coverage', {}).get('snapshot_complete') is False)
         if task.link_discovery and pending:
             prior_id = task.cursor.removeprefix(CURSOR_PREFIX)
             prior = self.journal.get(prior_id)
+            if resume_prior:
+                restore_discovery_snapshot(state, prior)
             state['discovery_snapshot_task_id'] = prior.get('discovery_snapshot_task_id', prior_id)
             state['discovery_reused_snapshot'] = True
             state['web_window_coverage'] = dict(prior['web_window_coverage'])
@@ -357,7 +360,7 @@ class Runner:
             if progress:
                 restore_discovery_snapshot(state, progress)
                 state['web_discovery_resumed_from'] = progress['source_task_id']
-            elif prior and prior.get('web_discovery_partial'):
+            elif resume_prior:
                 restore_discovery_snapshot(state, prior)
                 state['web_discovery_resumed_from'] = prior['task']['id']
             items = (self.fetch.scan(task, pulse, consumed, state, self.journal.save)
@@ -367,7 +370,7 @@ class Runner:
             candidates.setdefault(item['identity'], item)
         prior_rows = {row['identity']: row for row in state.get('rows', [])} if state.get('web_replan') else {}
         if task.link_discovery:
-            for identity in self.journal.delivered_links(task, candidates) - prior_rows.keys():
+            for identity in (consumed | self.journal.delivered_links(task, candidates)) - prior_rows.keys():
                 candidates.pop(identity)
         items = sorted(candidates.values(), key=lambda item: (timestamp(task.item_time(item)), item['identity']))
         if prior_rows.keys() - candidates.keys():
@@ -417,6 +420,9 @@ class Runner:
             state.update(checkpoint=dict(version=1, cursor=cursor, high_watermark=watermark),
                          consumed=sorted(consumed) if pending else [], pending_items=pending)
         state.pop('web_replan', None)
+        if state.get('web_quantity_policy') and not state.get('web_window_coverage', {}).get('snapshot_complete'):
+            state.update(checkpoint=dict(version=1, cursor=CURSOR_PREFIX + task.task_id, high_watermark=task.since),
+                         pending_items=pending, consumed=sorted(consumed))
         self.journal.save(state)
 
     def submit(self, state, rows, pulse):
@@ -485,7 +491,7 @@ class Runner:
 
     def persist(self, state, pulse):
         deadline = None if self.persistence_timeout is None else monotonic() + self.persistence_timeout
-        poll_delay = 5
+        poll_delay = state.get('receipt_poll_delay', 1.5)
         attempts = 0
         next_log = monotonic() + 60
         while pending := [row for row in state['rows'] if not self.confirmed(row)]:
@@ -499,8 +505,9 @@ class Runner:
                         and status not in (408, 429) and not (isinstance(status, int) and 500 <= status < 600)):
                     raise
                 attempts += 1
-                delay = retry_delay(attempts, getattr(exc, 'retry_after', None), minimum=poll_delay)
+                delay = retry_delay(attempts, getattr(exc, 'retry_after', None), minimum=max(5, poll_delay))
             if all(self.confirmed(row) for row in pending):
+                state.pop('receipt_poll_delay', None)
                 return
             if monotonic() >= next_log:
                 LOG.info('waiting for normal ingest task=%s remaining=%d admitted=%d',
@@ -512,6 +519,9 @@ class Runner:
                 if remaining <= 0:
                     raise KeywordTaskError('keyword_ingest_unconfirmed', retry=True)
                 delay = min(delay, remaining)
+            if attempts == 0:
+                poll_delay = min(30, max(5, poll_delay * 2))
+                state['receipt_poll_delay'] = poll_delay
             if self.defer_waits:
                 raise KeywordTaskDeferred(time() + delay)
             while delay > 0:
@@ -519,7 +529,6 @@ class Runner:
                 self.wait(interval)
                 delay -= interval
                 pulse()
-            poll_delay = min(30, poll_delay * 2)
 
     def advance(self, state):
         task_id = state['task']['id']
@@ -543,9 +552,6 @@ class Runner:
             self.journal.save(state)
         if 'failure' in state:
             return self.report_failure(state, pulse)
-        if state.get('link_discovery') and state.get('rows') and not all(
-                observation_verified(row) for row in state['rows']):
-            state.pop('completion', None)
         if 'completion' not in state:
             try:
                 if 'rows' not in state or state.get('web_replan'):
@@ -554,10 +560,13 @@ class Runner:
                     raise KeywordTaskError('web_link_discovery_disabled')
                 self.persist(state, pulse)
                 if state.get('link_discovery'):
-                    verify_observations(state, self.readback, self.journal.save, pulse)
+                    if any(row.get('outbound_message_hash') != canonical_hash(row['payload'])
+                           for row in state['rows']):
+                        raise KeywordTaskError('keyword_discovery_outbound_message_changed')
                     self.journal.record_links(KeywordTask.parse(state['task']),
                                               [row['identity'] for row in state['rows']])
-                window_error = state.get('web_window_error') or state.get('window_error')
+                window_error = state.get('window_error') or (
+                    None if state.get('web_quantity_policy') else state.get('web_window_error'))
                 if window_error and not (state.get('web_discovery_partial') and state.get('rows')
                                          and partial_discovery_warnings(state)
                                          and all(self.confirmed(row) for row in state['rows'])):
@@ -602,7 +611,7 @@ class Runner:
             raise ValueError('keyword completion was not confirmed')
         if state.get('link_discovery'):
             state['delivery_evidence'] = [dict(payload=row['payload'], receipt=row['receipt'],
-                outbound_message_hash=row['outbound_message_hash'], verification=row['verification'])
+                outbound_message_hash=row['outbound_message_hash'], verification=row.get('verification', {}))
                 for row in state.get('rows', [])]
         state['receipts'] = [row['receipt'] for row in state.pop('rows', [])] or state.get('receipts', [])
         self.journal.save(state, 'succeeded')
@@ -614,7 +623,7 @@ class Runner:
     def result(self, state):
         rows = state.get('rows', [])
         persisted = [row for row in rows if self.confirmed(row)]
-        confirmed = [row for row in persisted if not state.get('link_discovery') or observation_verified(row)]
+        confirmed = persisted
         versions = dict.fromkeys((row['receipt']['document_id'], row['receipt']['version_id'])
                                  for row in confirmed)
         ingested = sum(row.get('submitted', False) and row['receipt']['status'] == 'accepted'
@@ -638,11 +647,17 @@ class Runner:
                 reused_snapshot=state.get('discovery_reused_snapshot', False),
                 pending_count=len(state.get('pending_items', [])),
                 deduplication_scope=state['scope'], watermark_basis='schedule_until',
+                completion_basis='final_ingest_receipt',
                 verification=verification_summary(rows))
             result['link_discovery']['observation_snapshots'] = [
                 dict(document_id=row['receipt']['document_id'], version_id=row['receipt']['version_id'],
                      snapshot_id=row['verification']['snapshot_id'], snapshot_at=row['verification']['snapshot_at'])
                 for row in confirmed if row.get('verification', {}).get('snapshot_id')]
+            result['link_discovery']['observation_references'] = [
+                dict(document_id=row['receipt']['document_id'], version_id=row['receipt']['version_id'],
+                     source_record_key=row['payload']['source']['source_record_key'],
+                     snapshot_at=row['payload']['metrics']['snapshot_at'])
+                for row in confirmed if row['payload'].get('metrics', {}).get('snapshot_at')]
             if state.get('web_discovery_resumed_from'):
                 result['link_discovery']['resumed_from_task_id'] = state['web_discovery_resumed_from']
             if state.get('web_discovery_partial'):
@@ -662,6 +677,15 @@ class Runner:
         for key in ('news_coverage', 'news_unverified_items', 'trends_coverage', 'web_window_coverage'):
             if key in state:
                 result[key] = state[key]
+        if state.get('web_quantity_policy') and not state.get('failure'):
+            from .web_quantity_policy import delivery_summary
+            task = KeywordTask.parse(state['task'])
+            coverage = state.get('web_window_coverage', {})
+            result.update(delivery_summary(task.max_items, len(confirmed),
+                stop_reason=state.get('web_stop_reason') or (
+                    'snapshot_backlog' if state.get('discovery_reused_snapshot') else 'page_budget_exhausted'),
+                scope_complete=coverage.get('snapshot_complete', False)))
+            result['checkpoint_advanced'] = state.get('checkpoint', {}).get('high_watermark') == task.until
         return result
 
     def report_failure(self, state, pulse):
@@ -766,7 +790,8 @@ def main():
                             continue
                         candidate.register()
                         from .middle_keyword_sources import SourceScanner
-                        runner = Runner(candidate, journal, SourceScanner(config.whale_source_platform, news))
+                        runner = Runner(candidate, journal, SourceScanner(config.whale_source_platform, news,
+                            quantity_first=config.whale_source_platform == 'google_search'))
                         client = candidate
                     handled = runner.tick()
                     if args.once:

@@ -137,7 +137,7 @@ class WebObservationSnapshotTests(unittest.TestCase):
         snapshot['metrics']['platform_metrics']['searchflow_observation']['original_source']['payload_hash'] = 'wrong'
         self.assertFalse(snapshot_matches(snapshot, message, 'document-id', 'version-id'))
 
-    def test_unchanged_summary_can_complete_only_with_each_exact_snapshot(self):
+    def test_unchanged_summary_delivers_distinct_observation_references(self):
         fixture = SnapshotVersionFixture()
         with patch.dict(os.environ, SEARCHFLOW_WEB_LINK_DISCOVERY_ENABLED='1',
                         SEARCHFLOW_WEB_OBSERVATION_SNAPSHOTS_ENABLED='1'), runtime(fixture) as (runner, _, __):
@@ -148,13 +148,17 @@ class WebObservationSnapshotTests(unittest.TestCase):
             self.assertEqual(len(fixture.versions), 1)
             self.assertEqual(len(fixture.snapshots), 2)
             evidence = second['delivery_evidence'][0]
-            self.assertTrue(evidence['verification']['observation_match'])
-            snapshots = second['completion']['result']['link_discovery']['observation_snapshots']
-            self.assertEqual(snapshots[0]['snapshot_id'], evidence['verification']['snapshot_id'])
-            first_proof = first['delivery_evidence'][0]['verification']
-            self.assertNotEqual(first_proof['snapshot_id'], evidence['verification']['snapshot_id'])
+            self.assertEqual(evidence['verification'], {})
+            first_discovery = first['completion']['result']['link_discovery']
+            second_discovery = second['completion']['result']['link_discovery']
+            self.assertEqual(second_discovery['observation_snapshots'], [])
+            first_reference, = first_discovery['observation_references']
+            second_reference, = second_discovery['observation_references']
+            self.assertNotEqual(first_reference['source_record_key'], second_reference['source_record_key'])
             message = evidence['payload']
             target = ReadbackTarget(evidence['receipt']['document_id'], evidence['receipt']['version_id'], DATASET, 'google_search')
+            verified = runner.readback.read_observation_snapshot(target, message)
+            self.assertEqual(verified['snapshot']['id'], fixture.snapshots[second_reference['source_record_key']]['id'])
             fixture.snapshots.pop(message['source']['source_record_key'])
             with self.assertRaises(DomainError):
                 runner.readback.read_observation_snapshot(target, message)
@@ -172,6 +176,7 @@ class WebObservationSnapshotTests(unittest.TestCase):
                     expected_platform_payload_hash=canonical_hash(message['content']['platform_payload'])),
                     expected_payload=message['content']['platform_payload'], snapshot_id=snapshot['id'],
                     outbound_message=message))
+            entries[1].pop('snapshot_id')
             rows = export_rows(runner.readback, entries)
             self.assertEqual([row['task_id'] for row in rows], ['first-export', 'second-export'])
             self.assertEqual(rows[0]['scope'], rows[1]['scope'])
@@ -193,11 +198,15 @@ class WebObservationSnapshotTests(unittest.TestCase):
         with patch.dict(os.environ, SEARCHFLOW_WEB_LINK_DISCOVERY_ENABLED='1',
                         SEARCHFLOW_WEB_OBSERVATION_SNAPSHOTS_ENABLED='1'), runtime(fixture) as (runner, _, __):
             incoming = discovery_task('missing-snapshot')
-            self.run_round(runner, fixture, incoming, observation())
-            self.assertNotIn(incoming['id'], fixture.completed)
-            result = fixture.failures[incoming['id']]['result']
-            self.assertEqual(result['delivery_status'], 'none')
+            state = self.run_round(runner, fixture, incoming, observation())
+            result = fixture.completed[incoming['id']]['result']
+            self.assertEqual(result['delivery_status'], 'complete')
             self.assertEqual(result['link_discovery']['verification']['observation_matched_count'], 0)
+            evidence, = state['delivery_evidence']
+            target = ReadbackTarget(evidence['receipt']['document_id'], evidence['receipt']['version_id'],
+                                    DATASET, 'google_search')
+            with self.assertRaises(DomainError):
+                runner.readback.read_observation_snapshot(target, evidence['payload'])
 
     def test_changed_summary_still_requires_new_pinned_body_and_its_snapshot(self):
         fixture = SnapshotVersionFixture()

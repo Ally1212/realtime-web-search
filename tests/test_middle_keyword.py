@@ -896,7 +896,7 @@ class KeywordTests(unittest.TestCase):
             KeywordTask.parse(dict(discovered, payload=dict(discovered['payload'],
                                                             source_options={'web_mode': 'publication'})))
 
-    def test_web_link_discovery_retries_only_targets_left_after_first_recovery_pass(self):
+    def test_web_link_discovery_delivers_resolved_target_without_waiting_for_others(self):
         incoming = dict(task('web-discovery-target-recovery', max_items=1, options={'web_mode': 'link_discovery'}),
                         source_platform='google_search', spec_id='fixture-spec')
         first = 'https://www.google.com/goto?token=first'
@@ -908,60 +908,101 @@ class KeywordTests(unittest.TestCase):
             for wrapper in (first, delayed)]
         discovery._select_proxy = Mock(return_value=('http://relay:19001', 'exit'))
         resolver = discovery.transport._resolve_openserp_wrappers
-        resolver.side_effect = [({first: 'https://example.org/first', delayed: ''}, 0),
-                                ({delayed: 'https://example.org/delayed'}, 0)]
+        resolver.return_value = ({first: 'https://example.org/first', delayed: ''}, 0)
         store = Mock()
         store.connect.return_value.__enter__ = Mock(return_value=Mock())
         store.connect.return_value.__exit__ = Mock(return_value=False)
         store.campaign.return_value = {'id': 'fixture-campaign'}
         fixture = Fixture([incoming])
         fixture.platform = 'google_search'
-        clock = [1000.]
-        wait = Mock(side_effect=lambda delay: clock.__setitem__(0, clock[0] + delay))
+        wait = Mock()
         with patch.dict(os.environ, SEARCHFLOW_WEB_LINK_DISCOVERY_ENABLED='1'), \
                 patch('realtime.config.Config') as config, \
                 patch('realtime.campaign_store.CampaignStore', return_value=store), \
                 patch('realtime.serp_store.SerpStore'), \
                 patch.object(serp_worker, 'make_discovery', return_value=discovery), \
-                patch('realtime.middle_keyword_sources.time.time', side_effect=lambda: clock[0]), \
                 runtime(fixture) as (runner, _, _):
             config.return_value.google_web_max_pages = 11
-            runner.fetch = SourceScanner('google_search', Mock(), wait=wait)
+            runner.fetch = SourceScanner('google_search', Mock(), wait=wait, quantity_first=True)
             runner.tick()
-        self.assertEqual(sum(call.args[0] for call in wait.call_args_list), 180)
+        wait.assert_not_called()
         self.assertEqual(discovery._attempt.call_count, 11)
-        self.assertEqual([call.args[0] for call in resolver.call_args_list], [[first, delayed], [delayed]])
-        self.assertTrue(fixture.completed[incoming['id']]['result']['web_window_coverage']['snapshot_complete'])
+        self.assertEqual([call.args[0] for call in resolver.call_args_list], [[first, delayed]])
+        result = fixture.completed[incoming['id']]['result']
+        self.assertEqual(result['returned_count'], 1)
+        self.assertTrue(result['quantity_fulfilled'])
+        self.assertFalse(result['web_window_coverage']['snapshot_complete'])
+        self.assertFalse(result['checkpoint_advanced'])
 
-    def test_web_target_followup_reopens_with_same_due_time_and_respects_cutoff(self):
+    def test_web_quantity_skips_wrapper_retry_only_for_new_deliverable_links(self):
+        parsed = KeywordTask.parse(dict(task('web-link-limit', max_items=3,
+                                             options={'web_mode': 'link_discovery'}),
+                                        source_platform='google_search', spec_id='fixture-spec'))
         wrapper = 'https://www.google.com/goto?token=fixture'
-        rows = {'fixtures': [dict(observed_url=wrapper, link=None)]}
-        state = {'web_target_retry_attempted': [wrapper]}
-        discovery = web_discovery(0, deadline=1300)
-        discovery._select_proxy = Mock(return_value=('http://relay:19001', 'exit'))
-        resolver = discovery.transport._resolve_openserp_wrappers
-        resolver.return_value = ({wrapper: 'https://example.org/recovered'}, 0)
-        save = Mock()
-        scanner = SourceScanner('google_search', Mock(), defer_waits=True)
-        with patch('realtime.middle_keyword_sources.time.time', return_value=1000):
-            with self.assertRaises(KeywordTaskDeferred) as waiting:
-                scanner.followup_wrapped_targets(discovery, rows, state, save, Mock())
-        self.assertEqual(waiting.exception.retry_at, 1180)
-        reopened = json.loads(json.dumps(state))
-        with patch('realtime.middle_keyword_sources.time.time', return_value=1100):
-            with self.assertRaises(KeywordTaskDeferred) as waiting:
-                scanner.followup_wrapped_targets(discovery, rows, reopened, save, Mock())
-        self.assertEqual(waiting.exception.retry_at, 1180)
-        resolver.assert_not_called()
-        discovery.live_collection_stop_at = 1180
-        with patch('realtime.middle_keyword_sources.time.time', return_value=1179):
-            scanner.followup_wrapped_targets(discovery, rows, reopened, save, Mock())
-        resolver.assert_not_called()
-        discovery.live_collection_stop_at = 1300
-        with patch('realtime.middle_keyword_sources.time.time', return_value=1180):
-            scanner.followup_wrapped_targets(discovery, rows, reopened, save, Mock())
-        self.assertEqual(rows['fixtures'][0]['link'], 'https://example.org/recovered')
-        resolver.assert_called_once()
+        targets = [f'https://example.org/result-{index}' for index in range(3)]
+        store = Mock()
+        store.connect.return_value.__enter__ = Mock(return_value=Mock())
+        store.connect.return_value.__exit__ = Mock(return_value=False)
+        store.campaign.return_value = {'id': 'fixture-campaign'}
+
+        def page_results(discovery, query, page, state, key, pulse, save):
+            state['web_page_times'][key] = FIRST_SINCE
+            if page != 1:
+                return []
+            return [dict(target_url=url) for url in targets] + [
+                dict(observed_url=wrapper, target_url=None, resolution_status='unresolved')]
+
+        for shortfall in (False, True):
+            with self.subTest(shortfall=shortfall):
+                scanner = SourceScanner('google_search', Mock(), defer_waits=True, quantity_first=True)
+                scanner.web_page = Mock(side_effect=page_results)
+                scanner.delivered_links = Mock(return_value={canonical_hash(targets[0])} if shortfall else set())
+                consumed = {canonical_hash(targets[1])} if shortfall else set()
+                state = {'web_target_followup_at': 1180}
+                discovery = web_discovery(0)
+                discovery._select_proxy = Mock(return_value=('http://relay:19001', 'exit'))
+                resolver = discovery.transport._resolve_openserp_wrappers
+                resolver.return_value = ({}, 0)
+                with patch('realtime.config.Config') as config, \
+                        patch('realtime.campaign_store.CampaignStore', return_value=store), \
+                        patch('realtime.serp_store.SerpStore'), \
+                        patch.object(serp_worker, 'make_discovery', return_value=discovery), \
+                        patch('realtime.middle_keyword_sources.time.monotonic', return_value=1000):
+                    config.return_value.google_web_max_pages = 11
+                    items = scanner.web(parsed, Mock(), consumed, state, Mock())
+                self.assertEqual(len(items), 3)
+                self.assertFalse(state['web_window_coverage']['snapshot_complete'])
+                self.assertEqual(state['web_window_coverage']['unresolved_targets'], 1)
+                if shortfall:
+                    self.assertEqual(scanner.web_page.call_count, 11)
+                    resolver.assert_called_once_with([wrapper], 'http://relay:19001', deadline=1005, search_deadline=1005)
+                    self.assertEqual(state['web_stop_reason'], 'unresolved_targets')
+                else:
+                    scanner.web_page.assert_called_once()
+                    resolver.assert_not_called()
+                    self.assertEqual(state['web_stop_reason'], 'max_items_reached')
+
+    def test_receipt_first_recheck_is_fast_and_deferred_polling_backs_off(self):
+        runner = Runner(Mock(), Mock(), Mock(), defer_waits=True)
+        runner.poll_receipts = Mock()
+        state = {'rows': [{}]}
+        with patch('realtime.middle_keyword_runtime.time', return_value=1000):
+            for delay in (1.5, 5, 10):
+                with self.assertRaises(KeywordTaskDeferred) as deferred:
+                    runner.persist(state, Mock())
+                self.assertEqual(deferred.exception.retry_at, 1000 + delay)
+                state = json.loads(json.dumps(state))
+            throttled = RuntimeError('rate limited')
+            throttled.status_code = 429
+            throttled.retry_after = '60'
+            runner.poll_receipts.side_effect = throttled
+            with self.assertRaises(KeywordTaskDeferred) as deferred:
+                runner.persist(state, Mock())
+            self.assertGreaterEqual(deferred.exception.retry_at, 1060)
+        runner.poll_receipts.side_effect = lambda *_: state['rows'][0].update(
+            receipt=dict(status='duplicate', document_id='doc', version_id='version'))
+        runner.persist(state, Mock())
+        self.assertNotIn('receipt_poll_delay', state)
 
     def test_web_link_discovery_delivers_unknown_publications_and_deduplicates_across_restart(self):
         options = {'web_mode': 'link_discovery'}

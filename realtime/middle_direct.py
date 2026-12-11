@@ -623,7 +623,8 @@ class DirectTasks:
         state.pop('retry_at', None)
         journal = DirectJournal(self, state)
         with requests.Session() as session:
-            runner = Runner(client, journal, SourceScanner(self.platform, session, defer_waits=True),
+            runner = Runner(client, journal, SourceScanner(self.platform, session, defer_waits=True,
+                            quantity_first=self.platform == 'google_search'),
                             defer_waits=True, readback=self.readback)
             if 'keyword' not in state or state.pop('keyword_claim_pending', False):
                 state['keyword'] = runner.start(state['task'])
