@@ -565,8 +565,10 @@ class Runner:
                         raise KeywordTaskError('keyword_discovery_outbound_message_changed')
                     self.journal.record_links(KeywordTask.parse(state['task']),
                                               [row['identity'] for row in state['rows']])
-                window_error = state.get('window_error') or (
-                    None if state.get('web_quantity_policy') else state.get('web_window_error'))
+                window_error = state.get('web_window_error')
+                if state.get('web_quantity_policy') and state.get('web_stop_reason') != 'upstream_blocked':
+                    window_error = None
+                window_error = window_error or state.get('window_error')
                 if window_error and not (state.get('web_discovery_partial') and state.get('rows')
                                          and partial_discovery_warnings(state)
                                          and all(self.confirmed(row) for row in state['rows'])):

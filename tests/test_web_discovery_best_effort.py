@@ -128,6 +128,17 @@ class WebDiscoveryBestEffortTests(unittest.TestCase):
             self.assertNotIn('checkpoint', runner.journal.get(incoming['id']))
             self.assertFalse(fixture.submissions)
 
+    def test_quantity_first_keeps_upstream_failure_when_no_results_are_available(self):
+        incoming = discovery_task('quantity-first-blocked')
+        fixture = Fixture([incoming])
+        fixture.platform = 'google_search'
+        with source_fixture(fixture, links=0) as (runner, path, discovery, phase):
+            runner.fetch.quantity_first = True
+            runner.tick()
+            self.assertNotIn(incoming['id'], fixture.completed)
+            self.assertEqual(fixture.failures[incoming['id']]['message'], 'google_search_page_unconfirmed')
+            self.assertFalse(fixture.submissions)
+
     def test_refused_source_does_not_become_partial_success(self):
         incoming = discovery_task('best-effort-refused')
         fixture = Fixture([incoming])
