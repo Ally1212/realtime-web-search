@@ -459,7 +459,6 @@ class GoogleTransport:
             wrapped_google_results = 0
             resolved_google_results = 0
             resolved_after_search_deadline = 0
-            defer_wrappers = snapshot is not None and getattr(self, 'defer_keyword_wrappers', False)
             parallel_wrappers = strict_locale or (collection_stop_at is not None and bool(proxy_url))
             redirect_deadline = page_deadline
             if collection_stop_at is not None and not strict_locale:
@@ -485,7 +484,7 @@ class GoogleTransport:
                            and parsed_url.path.rstrip("/") == "/goto")
                 organic_rows.append((item, url, wrapped))
             resolved_wrappers = {}
-            if parallel_wrappers and not defer_wrappers:
+            if parallel_wrappers:
                 wrappers = list(dict.fromkeys(url for _, url, wrapped in organic_rows if wrapped))
                 resolved_wrappers, resolved_after_search_deadline = self._resolve_openserp_wrappers(
                     wrappers, proxy_url, deadline=redirect_deadline, search_deadline=page_deadline)
@@ -493,7 +492,7 @@ class GoogleTransport:
                 title = str(item.get("title") or "").strip()
                 if wrapped:
                     wrapped_google_results += 1
-                    if not (parallel_wrappers or defer_wrappers) and url not in resolved_wrappers:
+                    if not parallel_wrappers and url not in resolved_wrappers:
                         resolved_wrappers[url] = self._resolve_google_goto(
                             session, url, proxy_url, deadline=redirect_deadline)
                         if resolved_wrappers[url] and time.monotonic() > page_deadline:

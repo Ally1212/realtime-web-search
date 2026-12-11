@@ -471,7 +471,6 @@ class SourceScanner:
         discovery.transport.google_goto_wait_limit_seconds = 25
         discovery.transport.capture_keyword_observations = True
         quantity_first = task.link_discovery and self.quantity_first
-        discovery.transport.defer_keyword_wrappers = quantity_first
         rows = {}
         try:
             with renewed(pulse) as healthy:

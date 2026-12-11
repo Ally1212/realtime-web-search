@@ -296,31 +296,6 @@ class FreeGoogleTests(unittest.TestCase):
             ("Blocked", "https://www.google.com/goto?token=2", None, "unresolved"),
         ])
 
-    def test_keyword_snapshot_can_defer_wrapped_targets_without_losing_observations(self):
-        session = MagicMock()
-        session.__enter__.return_value = session
-        wrapper = "https://www.google.com/goto?token=1"
-        target = "https://example.com/direct"
-        self._openserp_response(session, results=[
-            {"type": "organic", "engine": "google", "title": "Direct", "url": target},
-            {"type": "organic", "engine": "google", "title": "Wrapped", "url": wrapper},
-        ], page=1, query="Target")
-        with patch("realtime.free_google.requests.Session", return_value=session), \
-             patch("realtime.free_google.public_result", side_effect=lambda url: url == target):
-            transport = GoogleTransport(5, "en", "")
-            transport.capture_keyword_observations = True
-            transport.defer_keyword_wrappers = True
-            parsed = transport.openserp("Target", 1, "http://proxy.example:80", None)
-        session.get.assert_called_once()
-        self.assertEqual([row.url for row in parsed], [target])
-        self.assertEqual(transport.last_serp_response["upstream_metadata"]["organic_link_counts"],
-                         {"observed": 2, "wrapped": 1, "resolved": 0, "saved": 1})
-        direct, wrapped = transport.last_serp_response["search_observations"]
-        self.assertEqual(direct["target_url"], target)
-        self.assertEqual(wrapped["observed_url"], wrapper)
-        self.assertIsNone(wrapped["target_url"])
-        self.assertEqual(wrapped["resolution_status"], "unresolved")
-
     def test_google_goto_waits_for_google_prescribed_same_origin_refresh_once(self):
         transport = GoogleTransport(5, 'en', '', validate_target_dns=False)
         session = Mock()
