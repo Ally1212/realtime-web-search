@@ -164,6 +164,117 @@ class MapsPhasesTests(unittest.TestCase):
         runtime.middle.read_snapshot.assert_not_called()
         self.assertEqual(runtime.collector.post.call_count, 2)
 
+    def test_places_receipt_backoff_is_saved_and_does_not_stop_heartbeats(self):
+        from datetime import datetime, timedelta, timezone
+        for status in (429, 503):
+            with self.subTest(status=status):
+                runtime, job, state, _ = self.fixture()
+                state['messages'] = [state.pop('message')]
+                error = ProductError('middle_rate_limited' if status == 429 else 'middle_collector_failed',
+                                     'temporary', status)
+                error.status_code, error.retry_after = status, 60
+                runtime.collector.post.side_effect = [{}, error, {}]
+                started = datetime.now(timezone.utc)
+                self.assertIsNone(runtime.advance(job, state))
+                saved = runtime.save.call_args.args[1]
+                self.assertGreaterEqual(datetime.fromisoformat(saved['delivery_retry_at']),
+                                        started + timedelta(seconds=60))
+                self.assertIsNone(runtime.advance(job, saved))
+                self.assertTrue(runtime.collector.post.call_args.args[0].endswith('/heartbeat'))
+                runtime.collector.upload_realtime.assert_not_called()
+
+    def test_lost_lease_stops_maps_completion_until_reclaimed(self):
+        from realtime.middle_ingest import task_conflict
+        runtime, job, state, receipt = self.fixture()
+        state['receipt'] = receipt
+        conflict = task_conflict(Mock(headers={}, json=lambda: dict(code='task_lease_lost')),
+                                 ProductError('middle_collector_failed', 'conflict', 503))
+        runtime.collector.post.side_effect = [{}, conflict, {'tasks': []}]
+        self.assertIsNone(runtime.advance(job, state))
+        saved = runtime.save.call_args.args[1]
+        self.assertNotIn('task', saved)
+        self.assertEqual(saved['receipt'], receipt)
+        self.assertIsNone(runtime.advance(job, saved))
+        self.assertTrue(runtime.collector.post.call_args.args[0].endswith('/claim'))
+        runtime.search.assert_not_called()
+        runtime.collector.upload_realtime.assert_not_called()
+
+    def test_consumer_cooldown_maintains_lease_without_collecting(self):
+        runtime, job, state, _ = self.fixture()
+        error = ProductError('middle_rate_limited', 'temporary', 429)
+        error.retry_after = 60
+        runtime.middle.status_for_request.side_effect = error
+        self.assertIsNone(runtime.advance(job, state))
+        runtime.collector.post.assert_called_once_with('/v1/collection/tasks/task/heartbeat',
+                                                       dict(agent_id=runtime.collector.agent_id))
+        runtime.search.assert_not_called()
+        runtime.collector.upload_realtime.assert_not_called()
+
+    def test_completed_maps_query_with_lost_lease_only_reads_saved_versions(self):
+        runtime, job, state, receipt = self.fixture()
+        state.pop('task')
+        state['receipt'] = receipt
+        runtime.middle.status_for_request.return_value = dict(platform_status='succeeded')
+        runtime.middle.results_page.return_value = dict(items=[dict(document=dict(id='doc'))])
+        runtime.middle.read_snapshot.return_value = {'places': []}
+        result = runtime.advance(job, state, prepare_only=True)
+        self.assertTrue(result['middle_verified'])
+        runtime.collector.post.assert_not_called()
+        runtime.search.assert_not_called()
+        runtime.collector.upload_realtime.assert_not_called()
+
+    def test_terminal_maps_query_without_delivery_cannot_start_a_search(self):
+        runtime, job, state, _ = self.fixture()
+        state.pop('message')
+        runtime.middle.status_for_request.return_value = dict(platform_status='succeeded')
+        with self.assertRaises(ProductError) as raised:
+            runtime.advance(job, state)
+        self.assertEqual(raised.exception.code, 'middle_snapshot_mismatch')
+        runtime.search.assert_not_called()
+        runtime.collector.post.assert_not_called()
+
+    def test_readback_failure_closes_local_job_without_cancelling_terminal_query(self):
+        from datetime import datetime, timezone
+        from realtime.middle_maps_runtime import process_middle_pending
+        for status in ('succeeded', 'partial', 'failed', 'canceled'):
+            with self.subTest(status=status):
+                runtime, job, state, receipt = self.fixture()
+                state['receipt'] = receipt
+                job.update(middle_state=state, created_at=datetime.now(timezone.utc))
+                runtime.save.side_effect = lambda job, saved: job.update(middle_state=deepcopy(saved))
+                runtime.middle.status_for_request.return_value = dict(platform_status=status)
+                runtime.middle.results_page.return_value = dict(items=[dict(document=dict(id='other'))])
+                with patch('realtime.google_local_jobs.LocalJobStore') as store, \
+                     patch('realtime.middle_maps_runtime.store_middle_state',
+                           side_effect=lambda base, job: job['middle_state']):
+                    process_middle_pending(Mock(), runtime, rows=[job])
+                error = 'middle_snapshot_mismatch' if status in ('succeeded', 'partial') else 'middle_maps_failed'
+                store.return_value.finish.assert_called_once_with(job, error=error)
+                runtime.middle.cancel.assert_not_called()
+                runtime.search.assert_not_called()
+
+    def test_maps_size_rejection_reduces_batch_while_preserving_confirmed_places(self):
+        runtime, job, state, receipt = self.fixture()
+        message = state.pop('message')
+        state['messages'] = [dict(message, source=dict(message['source'], source_record_key=str(index)))
+                             for index in range(4)]
+        runtime.collector.post.side_effect = lambda path, body: dict(receipts=[
+            dict(receipt, source_record_key='0') if row['source_record_key'] == '0'
+            else dict(row, status='unknown') for row in body]) if path.endswith('/receipts') else {}
+        refused = ProductError('middle_collector_failed', 'too large', 503)
+        refused.status_code = 413
+        runtime.collector.upload_realtime.side_effect = [refused, None]
+        self.assertIsNone(runtime.advance(job, state))
+        submitted = [call.args[0] for call in runtime.collector.upload_realtime.call_args_list]
+        self.assertEqual(submitted, [state['messages'][1:], state['messages'][1:2]])
+        saved = runtime.save.call_args.args[1]
+        self.assertEqual(saved['delivery_receipts'][0]['document_id'], 'doc')
+        runtime.collector.upload_realtime.side_effect = refused
+        with self.assertRaises(ProductError) as error:
+            runtime.advance(job, saved)
+        self.assertEqual(error.exception.code, 'maps_snapshot_too_large')
+        runtime.search.assert_not_called()
+
     def test_saved_snapshot_is_repacked_after_explicit_size_rejection(self):
         runtime, job, state, receipt = self.fixture()
         receipt['status'] = 'pending'

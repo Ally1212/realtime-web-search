@@ -54,6 +54,21 @@ class ReconcileTests(unittest.TestCase):
             self.assertFalse(report['replay_authorized'])
         self.assertNotIn('readback',self.adapter.calls)
 
+    def test_old_or_queued_estimates_do_not_override_terminal_ids(self):
+        for status in ({}, dict(status='queued')):
+            with self.subTest(status=status):
+                self.state(phase='awaiting_terminal',acknowledgment=dict(
+                    document_id='estimate',version_id='temporary',**status))
+                self.assertEqual(self.inspect()['version_id'],'ver_test')
+
+    def test_confirmed_acknowledgment_and_previously_read_target_stay_fixed(self):
+        self.state(phase='awaiting_terminal',acknowledgment=dict(status='accepted',
+            document_id='doc_test',version_id='pinned'))
+        with self.assertRaisesRegex(ValueError,'receipt'):self.inspect()
+        self.state(phase='terminal',acknowledgment={},target=dict(document_id='doc_test',version_id='pinned'))
+        with self.assertRaisesRegex(ValueError,'pinned'):self.inspect()
+        self.assertNotIn('readback',self.adapter.calls)
+
     def test_missing_source_evidence_is_unknown_not_failed(self):
         self.state(phase='source_intent',request_id=None)
         report=self.inspect()

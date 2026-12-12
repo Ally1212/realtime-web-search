@@ -17,13 +17,14 @@ from .maps_provider import check_review_runtime, config, search
 from pathlib import Path
 
 
-def active_maps_load(base):
+def active_maps_load(base, *, agent_id=''):
     with base.connect() as db:
         return db.execute("""SELECT
             (SELECT count(*) FROM sf_google_local_jobs WHERE status='running' AND middle_state ? 'task') +
             (SELECT count(*) FROM sf_middle_direct_tasks
-             WHERE source_platform='google_maps' AND status='running') AS load
-            """).fetchone()['load']
+             WHERE source_platform='google_maps' AND status='running'
+             AND (%s='' OR coalesce(state #>> '{task,leased_by}', '') IN ('', %s))) AS load
+            """, (agent_id, agent_id)).fetchone()['load']
 
 
 class ParallelMapsRunner:
@@ -50,7 +51,9 @@ class ParallelMapsRunner:
             queued = db.execute("SELECT EXISTS(SELECT 1 FROM sf_google_local_jobs WHERE status='queued') AS pending").fetchone()['pending']
             direct = db.execute("""SELECT task_id,state->>'retry_at' AS retry_at,
                 state #>> '{task,task_type}' = 'keyword_search' AS keyword FROM sf_middle_direct_tasks
-                WHERE source_platform='google_maps' AND status='running' ORDER BY updated_at,task_id""").fetchall()
+                WHERE source_platform='google_maps' AND status='running'
+                AND coalesce(state #>> '{task,leased_by}', '') IN ('', %s)
+                ORDER BY updated_at,task_id""", (self.phases.collector.agent_id,)).fetchall()
 
         now = datetime.now(timezone.utc)
         for row in direct:
@@ -161,6 +164,7 @@ def main():
         phases.collector.register()
         runner = None
         if lanes > 1:
+            phases.collector.load = partial(active_maps_load, store.base, agent_id=phases.collector.agent_id)
             executor = resources.enter_context(ThreadPoolExecutor(max_workers=lanes, thread_name_prefix='maps'))
             runner = ParallelMapsRunner(store.base, phases, direct, lanes, executor)
         logging.warning('Maps runner ready execution_concurrency=%s collector=%s', lanes, phases.collector.agent_id)

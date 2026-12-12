@@ -21,6 +21,15 @@ from .google_serp_delivery import saved_web_run_message, with_search_snapshot_te
 from .google_whale_readback import ReadbackTarget
 
 
+def verify_acknowledgment(acknowledgment, receipt):
+    """Only terminal writer acknowledgments bind IDs. Older journals omitted status."""
+    if acknowledgment.get('status') in ('accepted', 'duplicate'):
+        if receipt.get('status') not in ('accepted', 'duplicate') or any(
+                not acknowledgment.get(key) or acknowledgment[key] != receipt.get(key)
+                for key in ('document_id', 'version_id')):
+            raise ValueError('receipt identity differs')
+
+
 def web_plan(*, dataset_id, source_name, collector_id):
     for value in (dataset_id, source_name, collector_id):
         if not isinstance(value, str) or not value.strip() or len(value) > 256:
@@ -159,7 +168,9 @@ class WebOnce:
                 except Exception:
                     return state
                 # Keep only fixed IDs; never persist arbitrary platform/exception text.
-                ack = {k:ack[k] for k in ('document_id','version_id') if k in ack}
+                ack = {key: ack[key] for key in ('status', 'document_id', 'version_id') if key in ack}
+                if ack.get('status') not in (None, 'queued', 'accepted', 'duplicate'):
+                    raise ValueError('invalid writer acknowledgment')
                 self._save(state, 'awaiting_terminal', acknowledgment=ack)
             if state['phase'] == 'awaiting_terminal':
                 if state['receipt_polls'] >= self.plan['max_receipt_polls']:
@@ -183,6 +194,7 @@ class WebOnce:
                     for k in ('source_platform','source_name','source_record_key')})
                 if any(receipt.get(k) != v for k,v in query.items()):
                     raise ValueError('receipt event scope differs')
+                verify_acknowledgment(state['acknowledgment'], receipt)
                 status = receipt.get('status')
                 if status in {'failed','rejected'}:
                     self._save(state, 'rejected', reason='writer_rejected')
@@ -190,9 +202,6 @@ class WebOnce:
                 if status not in {'accepted','duplicate'}:
                     return state
                 # IDs must bind to the acknowledgement if already known.
-                for key, value in state['acknowledgment'].items():
-                    if receipt.get(key) != value:
-                        raise ValueError('receipt identity differs')
                 target = ReadbackTarget(receipt['document_id'],receipt['version_id'],
                     self.plan['dataset_id'],'google_search',
                     expected_platform_payload_hash=message['source']['payload_hash'])

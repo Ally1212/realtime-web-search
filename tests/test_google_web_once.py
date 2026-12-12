@@ -70,6 +70,17 @@ class WebOnceTests(unittest.TestCase):
         self.advance()
         self.assertEqual(self.adapter.calls,['source','validate','bulk','receipt','readback'])
 
+    def test_confirmed_version_is_still_bound_after_restart(self):
+        self.adapter.bulk_once=lambda message:dict(status='accepted',document_id='doc_test',version_id='ver_test')
+        self.adapter.failure='readback'
+        with self.assertRaisesRegex(ValueError,'pinned'):self.advance()
+        self.adapter.failure=None
+        runner=WebOnce(self.runner.path.parent,self.plan,self.adapter)
+        state=runner.advance(authorized_plan_hash=runner.plan_hash)
+        self.assertEqual(state['phase'],'verified')
+        self.assertEqual(state['acknowledgment']['status'],'accepted')
+        self.assertEqual(self.adapter.calls.count('receipt'),1)
+
     def test_missing_authorization_and_nonidle_do_nothing(self):
         with self.assertRaises(ValueError):self.runner.advance(authorized_plan_hash='wrong')
         self.adapter.idle=False

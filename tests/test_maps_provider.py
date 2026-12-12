@@ -631,7 +631,7 @@ class MapsDBTests(unittest.TestCase):
             entered.wait(timeout=30)
             self.assertTrue(release.wait(timeout=30))
 
-        phases = Mock()
+        phases = Mock(collector=Mock(agent_id='maps-test-agent'))
         phases.advance.side_effect = advance
         with ThreadPoolExecutor(max_workers=100) as executor:
             runner = ParallelMapsRunner(self.product.base, phases, Mock(), 100, executor)
@@ -670,7 +670,7 @@ class MapsDBTests(unittest.TestCase):
                 running.set()
                 self.assertTrue(release.wait(timeout=10))
 
-        phases = Mock()
+        phases = Mock(collector=Mock(agent_id='maps-test-agent'))
         phases.advance.side_effect = advance
         with ThreadPoolExecutor(max_workers=2) as executor:
             runner = ParallelMapsRunner(self.product.base, phases, Mock(), 2, executor)
@@ -703,7 +703,8 @@ class MapsDBTests(unittest.TestCase):
                            (task_id, Jsonb({'task': {'id': task_id}})))
         entered, release, lock = Barrier(101), Event(), Lock()
         executed = []
-        direct = DirectTasks(self.product.base, Mock(), source='google_maps')
+        collector = Mock(agent_id='maps-test-agent')
+        direct = DirectTasks(self.product.base, collector, source='google_maps')
 
         def advance(state):
             with lock:
@@ -713,7 +714,7 @@ class MapsDBTests(unittest.TestCase):
 
         direct.advance = advance
         with ThreadPoolExecutor(max_workers=100) as executor:
-            runner = ParallelMapsRunner(self.product.base, Mock(), direct, 100, executor)
+            runner = ParallelMapsRunner(self.product.base, Mock(collector=collector), direct, 100, executor)
             try:
                 runner.tick()
                 entered.wait(timeout=30)

@@ -259,6 +259,48 @@ if __name__ == "__main__":
 
 
 class ReadbackRateLimitTests(unittest.TestCase):
+    def test_http_date_backoff_is_respected_without_holding_the_worker(self):
+        from datetime import datetime, timedelta, timezone
+        from email.utils import format_datetime
+        from unittest.mock import patch
+        for status, code in ((429, 'rate_limited'), (503, 'source_error')):
+            with self.subTest(status=status):
+                session = Mock()
+                limited = response(status, {})
+                limited.headers = {'Retry-After': format_datetime(
+                    datetime.now(timezone.utc) + timedelta(seconds=60), usegmt=True)}
+                session.request.side_effect = [limited, response(200, {})]
+                client = WhaleReadbackClient('https://middle.test', 'secret', session=session)
+                with patch('realtime.google_whale_readback.time.sleep') as sleep:
+                    for _ in range(2):
+                        with self.assertRaises(DomainError) as caught:
+                            client._request('GET', '/v1/documents/doc_test')
+                        self.assertEqual(caught.exception.code, code)
+                        self.assertGreater(caught.exception.retry_after, 55)
+                    sleep.assert_not_called()
+                session.request.assert_called_once()
+
+    def test_last_retry_defers_next_request_until_server_window(self):
+        from unittest.mock import patch
+        for status in (429, 503):
+            with self.subTest(status=status):
+                session = Mock()
+                limited = response(status, {})
+                limited.headers = {'Retry-After': '3'}
+                session.request.side_effect = [limited] * 3 + [response(200, {})]
+                client = WhaleReadbackClient('https://middle.test', 'secret', session=session)
+                with patch('realtime.google_whale_readback.time.sleep') as sleep, \
+                        patch('realtime.google_whale_readback.time.monotonic', return_value=100) as clock:
+                    with self.assertRaises(DomainError):
+                        client._request('POST', '/v1/versions/batch-get', body={})
+                    self.assertEqual(sleep.call_count, 2)
+                    clock.return_value = 102
+                    with self.assertRaises(DomainError):
+                        client._request('GET', '/v1/documents/doc_test')
+                    self.assertEqual(session.request.call_count, 3)
+                    clock.return_value = 103
+                    self.assertEqual(client._request('GET', '/v1/documents/doc_test'), {})
+
     def test_read_only_retry_respects_server_delay(self):
         from unittest.mock import patch
         session = Mock()

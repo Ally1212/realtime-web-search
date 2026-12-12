@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import re
+import threading
 import time
 from .google_data import digest
 from urllib.parse import quote, urlsplit
@@ -14,6 +15,7 @@ from urllib.parse import quote, urlsplit
 import requests
 
 from .google_domain import DomainError, text
+from .middle_retry import retry_after_seconds
 
 
 @dataclass(frozen=True)
@@ -54,11 +56,24 @@ class WhaleReadbackClient:
         self._interval = min_interval_seconds
         self._last_request = None
         self._retry_not_before = 0
+        self._retry_status = 429
+        self._request_lock = threading.Lock()
         self._session = session or requests.Session()
 
     def _request(self, method, path, *, body=None):
-        if time.monotonic() < self._retry_not_before:
-            raise DomainError('rate_limited', 'Middle readback is waiting for retry window', 429)
+        with self._request_lock:
+            return self._read(method, path, body)
+
+    def _deferred(self, remaining):
+        code = 'rate_limited' if self._retry_status == 429 else 'source_error'
+        error = DomainError(code, 'Middle readback is waiting for retry window', self._retry_status)
+        error.retry_after = remaining
+        return error
+
+    def _read(self, method, path, body):
+        remaining = self._retry_not_before - time.monotonic()
+        if remaining > 0:
+            raise self._deferred(remaining)
         # All calls here read data; POST is permitted only for batch reads.
         retryable = method == 'GET' or (method == 'POST' and path in (
             '/v1/documents/batch-get', '/v1/versions/batch-get'))
@@ -78,23 +93,16 @@ class WhaleReadbackClient:
                 )
             except requests.RequestException:
                 raise DomainError("source_error", "Whale readback network failed", 503) from None
-            if response.status_code != 429 or not retryable:
+            if response.status_code not in (429, 503) or not retryable:
                 break
-            if attempt == 2:
-                raise DomainError('rate_limited', 'Middle readback rate limit exceeded', 429)
-            try:
-                delay = float(response.headers.get('Retry-After', '1'))
-            except (TypeError, ValueError):
-                delay = 1
+            delay = max(1, retry_after_seconds(response.headers.get('Retry-After')))
             # Respect long backoffs by returning to the durable coordinator,
             # rather than blocking a worker or retrying earlier than allowed.
-            import math
-            if not math.isfinite(delay) or delay < 0:
-                delay = 1
-            if delay > 10:
+            if delay > 10 or attempt == 2:
+                self._retry_status = response.status_code
                 self._retry_not_before = time.monotonic() + delay
-                raise DomainError('rate_limited', 'Middle readback deferred by rate limit', 429)
-            time.sleep(max(1, delay))
+                raise self._deferred(delay)
+            time.sleep(delay)
         if response.status_code in {401, 403}:
             raise DomainError("not_authorized", "Consumer key lacks document/version read access", 403)
         if response.status_code == 404:

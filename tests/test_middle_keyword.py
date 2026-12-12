@@ -519,6 +519,52 @@ class KeywordTests(unittest.TestCase):
             self.assertIn('admission-delay', platform.completed)
             self.assertGreater(platform.calls.count('/v1/collection/tasks/admission-delay/heartbeat'), 4)
 
+    def test_normal_queue_splits_413_before_replaying_the_same_events(self):
+        platform = Fixture([task('split')])
+        platform.feed = rss(news('first', 10), news('second', 20), news('third', 30))
+        with runtime(platform) as (runner, _, __):
+            post = runner.client.post
+            attempted = []
+
+            def limited(path, payload):
+                if path.endswith('/bulk'):
+                    attempted.append(json.loads(json.dumps(payload)))
+                    if len(payload) > 1:
+                        error = RuntimeError('Whale HTTP 413')
+                        error.status_code = 413
+                        raise error
+                return post(path, payload)
+
+            with patch.object(runner.client, 'post', side_effect=limited):
+                runner.tick()
+            self.assertEqual(len(attempted[0]), 3)
+            self.assertEqual([len(batch) for batch in attempted], [3, 1, 2, 1, 1])
+            self.assertEqual(platform.submissions, attempted[0])
+            self.assertEqual(platform.completed['split']['ingested_count'], 3)
+            self.assertNotIn('split', platform.failures)
+
+    def test_normal_receipt_reads_ignore_payload_size_but_writes_remain_bounded(self):
+        client = Mock()
+        runner = Runner(client, Mock(), Mock())
+        rows = []
+        for index in range(6):
+            source = dict(source_platform='google_news', source_name='fixture', source_record_key=str(index))
+            payload = dict(dataset_id=DATASET, source=source, content={'text': 'x' * 400_000})
+            rows.append(dict(dataset_id=DATASET, record_key=str(index), payload=payload))
+
+        def post(path, payload):
+            if path.endswith('/receipts'):
+                return dict(receipts=[dict(query, status='unknown') for query in payload])
+            self.assertLessEqual(len(json.dumps(payload).encode()), 1_000_000)
+            return [dict(receipt_status='queued') for item in payload]
+
+        client.post.side_effect = post
+        runner.poll_receipts(dict(rows=rows), rows, Mock())
+        calls = client.post.call_args_list
+        self.assertEqual([len(call.args[1]) for call in calls if call.args[0].endswith('/receipts')], [6])
+        self.assertEqual([len(call.args[1]) for call in calls if call.args[0].endswith('/bulk')], [2, 2, 2])
+        self.assertTrue(all(row['admitted'] for row in rows))
+
     def test_partial_cursor_retains_results_that_disappear_from_upstream(self):
         platform = Fixture([task('snapshot-first', max_items=1)])
         platform.feed = rss(news('first', 10), news('disappeared', 20))

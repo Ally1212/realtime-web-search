@@ -105,6 +105,12 @@ class MiddleLiveTests(unittest.TestCase):
         self.assertEqual(len(reader.read_pairs.call_args.args[0]), 26)
 
     def test_intake_advances_while_previous_readback_is_blocked(self):
+        self.check_readback_dispatch(now() + timedelta(minutes=5))
+
+    def test_expired_collection_does_not_strand_a_confirmed_readback(self):
+        self.check_readback_dispatch(now() - timedelta(seconds=1))
+
+    def check_readback_dispatch(self, deadline):
         runner = object.__new__(LiveRunner)
         runner.source = 'google_news'
         runner.config, runner.collector, runner.store, runner.middle = Mock(), Mock(), Mock(), Mock()
@@ -112,7 +118,7 @@ class MiddleLiveTests(unittest.TestCase):
         db = connection.return_value.__enter__.return_value
         db.execute.return_value.fetchone.return_value = {'acquired': True}
         old = dict(id='old', status='running', parameters=dict(source='google_news'),
-                   deadline_at=now()+timedelta(minutes=5), response=dict(stage='readback_pending'))
+                   deadline_at=deadline, response=dict(stage='readback_pending'))
         new = dict(id='new', status='queued', parameters=dict(source='google_news'),
                    deadline_at=now()+timedelta(minutes=5), response=None)
         db.execute.return_value.fetchall.side_effect = [[old], [old, new]]
@@ -140,6 +146,25 @@ class MiddleLiveTests(unittest.TestCase):
         runner.finish_readback.assert_called_once_with(old, old['response'])
         self.assertEqual(admitted_during_readback, [True])
 
+    def test_failed_final_readback_never_charges_or_cancels_completed_query(self):
+        runner = object.__new__(LiveRunner)
+        runner.config = Mock(whale_dataset_id='social_media_raw', whale_source_platform='google_search')
+        runner.store, runner.middle, runner.stop_campaign = Mock(), Mock(), Mock()
+        state, runner.reader, _, _ = sample()
+        state['stage'] = 'readback_pending'
+        runner.reader._read_pair.side_effect = DomainError('source_error', 'sensitive payload', 503)
+        job = dict(id='job', response=state, status='running', deadline_at=now() + timedelta(minutes=1))
+        with self.assertRaises(DomainError):
+            runner.advance(job)
+        runner.store.finish.assert_not_called()
+        job['deadline_at'] = now() - timedelta(seconds=1)
+        runner.advance(job)
+        runner.store.finish.assert_called_once_with('job', 'failed', state, 'middle_readback_failed')
+        runner.middle.cancel.assert_not_called()
+        self.assertFalse(state['download_ready'])
+        self.assertFalse(state['readback_verified'])
+        self.assertNotIn('sensitive payload', str(state))
+
     def test_single_oversize_message_fails_before_writing_to_middle(self):
         runner = object.__new__(LiveRunner)
         runner.config, runner.collector = Mock(whale_ingest_batch_size=50), Mock()
@@ -149,6 +174,12 @@ class MiddleLiveTests(unittest.TestCase):
         runner.collector.session.post.assert_not_called()
 
     def test_two_owned_jobs_execute_together_while_third_stays_queued(self):
+        self.check_owned_jobs(settling=False)
+
+    def test_receipt_grace_keeps_parallel_dispatch_after_collection_deadline(self):
+        self.check_owned_jobs(settling=True)
+
+    def check_owned_jobs(self, *, settling):
         runner = object.__new__(LiveRunner)
         runner.source = 'google_web'
         runner.config, runner.collector, runner.store, runner.middle = Mock(), Mock(), Mock(), Mock()
@@ -159,6 +190,9 @@ class MiddleLiveTests(unittest.TestCase):
         deadline = now() + timedelta(minutes=15)
         jobs = [dict(id=i,status='running',parameters=dict(source='google_web'),deadline_at=deadline,
                      response={'task': {'id': i}}) for i in ('a', 'b')]
+        if settling:
+            jobs[0].update(deadline_at=now() - timedelta(seconds=1), payload_deferred=True)
+            jobs[0]['response'].update(ingest_started_at=time.time() - 10, persistence_deadline_at=time.time() + 60)
         jobs.append(dict(id='c',status='queued',parameters=dict(source='google_web'),deadline_at=deadline,response=None))
         db.execute.return_value.fetchall.return_value = jobs
         both = {job['id']: Event() for job in jobs[:2]}
@@ -316,7 +350,7 @@ class MiddleLiveTests(unittest.TestCase):
     def test_realtime_upload_is_scoped_and_does_not_touch_global_switches(self):
         runner=object.__new__(LiveRunner);runner.config=Mock(whale_collector_api_key='private')
         runner.collector=Mock(base_url='https://middle.test')
-        runner.collector.session.post.return_value=Mock(status_code=202,json=lambda:[{}])
+        runner.collector.session.post.return_value=Mock(status_code=202,json=lambda:[{'receipt_status': 'queued'}])
         state,*_=sample();runner.upload(state)
         call=runner.collector.session.post.call_args
         self.assertEqual(call.kwargs['headers']['X-Ingest-Class'],'realtime')

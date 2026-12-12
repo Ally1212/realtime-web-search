@@ -132,6 +132,7 @@ def run_serp_campaign(campaign_id: str, config: Config | None = None,
         discovery.live_collection_stop_at = collection_stop_at
     discovery.require_web_first_page = private_web
     if private_web:
+        discovery.web_max_items = opts.get('web_max_items', 0)
         # Private live queries must attempt later pages even if one page fails.
         # This bounded invocation owns its page budget; no shared frontier lease.
         discovery.page_batch_acquirer = None

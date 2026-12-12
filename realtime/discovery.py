@@ -835,6 +835,8 @@ class SearchDiscovery:
                 else:
                     page_start, page_end = 1, 0
             for page in range(page_start, page_end + 1):
+                if getattr(self, 'web_max_items', 0) and len(found) >= self.web_max_items:
+                    break
                 if self.should_continue and not self.should_continue():
                     if batch and self.page_batch_releaser:
                         self.page_batch_releaser(batch)

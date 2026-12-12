@@ -159,6 +159,20 @@ class MapsSubscriptionFlowTests(unittest.TestCase):
         with psycopg.connect(self.database) as db:
             db.execute(sql.SQL('DROP SCHEMA {} CASCADE').format(sql.Identifier(self.schema)))
 
+    def test_foreign_maps_lease_does_not_consume_local_capacity(self):
+        collector = Mock(agent_id=AGENT, supported_task_types=('live_query',))
+        collector.post.return_value = {'tasks': []}
+        direct = DirectTasks(self.base, collector, source='google_maps')
+        direct.save(dict(task=dict(id='foreign', task_type='live_query', leased_by='another-agent')))
+        executor = Mock()
+        runner = maps_worker.ParallelMapsRunner(self.base, Mock(collector=collector), direct, 2, executor)
+        runner.tick()
+        executor.submit.assert_not_called()
+        self.assertEqual(collector.post.call_args.args[1]['limit'], 2)
+        self.assertEqual(maps_worker.active_maps_load(self.base, agent_id=AGENT), 0)
+        direct.save(dict(task=dict(id='legacy', task_type='live_query')))
+        self.assertEqual(maps_worker.active_maps_load(self.base, agent_id=AGENT), 1)
+
     def test_two_rounds_through_maps_dispatch_and_fixed_version_readback(self):
         class MapsPlatform(Fixture):
             def route(self, path, body, auth):

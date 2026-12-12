@@ -49,7 +49,7 @@ class WebQueueWakeupTests(unittest.TestCase):
         runner.config = self.config
         runner.store = self.store
         runner.middle = Mock(base_url='https://middle.invalid', _key='fixture')
-        runner.collector = Mock()
+        runner.collector = Mock(agent_id='queue-test-agent')
         runner.collector.heartbeat.side_effect = lambda *_: idle.set()
         runner.realtime_precollection = nullcontext
         runner.handle_step_error = Mock()
@@ -78,9 +78,7 @@ class WebQueueWakeupTests(unittest.TestCase):
         runner.advance = advance
         with (patch.dict(os.environ, SEARCHFLOW_WEB_COLLECTION_SLOTS='2'),
               patch.object(self.store.base, 'connect', side_effect=stoppable_connection),
-              patch('realtime.middle_direct.DirectTasks') as direct):
-            direct.return_value.poll.return_value = False
-            direct.return_value.has_ready.return_value = False
+              patch('realtime.middle_direct.DirectTasks.poll', return_value=False)):
             thread = Thread(target=run, daemon=True)
             thread.start()
             try:

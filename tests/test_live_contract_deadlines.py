@@ -110,7 +110,7 @@ def test_submitted_batch_can_confirm_after_collection_deadline_without_recollect
     state['web_hard_deadline_at'] = 1000
     receipts = [dict(status='accepted', document_id='doc_original', version_id='ver_original')]
     with patch('realtime.middle_direct.time.time', return_value=1001), \
-            patch('realtime.middle_direct.processing_receipts', return_value=receipts):
+            patch('realtime.middle_ingest.processing_receipts', return_value=receipts):
         runner.advance(state)
     runner.collect.assert_not_called()
     runner.collector.session.post.assert_not_called()
@@ -146,7 +146,7 @@ def test_unknown_receipt_after_deadline_does_not_create_a_new_submission():
                                                 source_record_key='original-event'), content={})])
     state['web_hard_deadline_at'] = 1000
     with patch('realtime.middle_direct.time.time', return_value=1001), \
-            patch('realtime.middle_direct.processing_receipts', return_value=[{'status': 'unknown'}]):
+            patch('realtime.middle_ingest.processing_receipts', return_value=[{'status': 'unknown'}]):
         runner.advance(state)
     runner.collector.session.post.assert_not_called()
     assert not any(call.args[0].endswith('/complete') for call in runner.collector.post.call_args_list)

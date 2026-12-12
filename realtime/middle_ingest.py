@@ -3,14 +3,14 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import math
 import random
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import UUID
 import requests
+from .product import ProductError
+from .middle_retry import retry_after_seconds
 from .serp_fields import normalize_serp_url, public_serp_url, result_items
 from .serp_console import options, NEWS_LOCALES
 TASK_TYPES = ('live_query', 'keyword_search')
@@ -18,17 +18,9 @@ LOG = logging.getLogger(__name__)
 LINK_EVENT_IDENTITY_VERSION = 'serp-link-observation-2'
 
 def retry_delay(attempts, retry_after=None, *, minimum=0, now=None):
-    delay=max(minimum,min(3600,2**min(max(0,attempts),10)))
-    if retry_after is not None:
-        try:
-            seconds=float(retry_after)
-        except (ValueError,TypeError):
-            try:
-                date=parsedate_to_datetime(str(retry_after))
-                seconds=(date-(now or datetime.now(timezone.utc))).total_seconds()
-            except (ValueError,TypeError,OverflowError):seconds=0
-        if math.isfinite(seconds):delay=max(delay,min(86400,max(0,seconds)))
-    return delay+random.uniform(0,min(30,delay*.1))
+    delay = max(minimum, min(3600, 2 ** min(max(0, attempts), 10)),
+                retry_after_seconds(retry_after, now=now))
+    return delay + random.uniform(0, min(30, delay * .1))
 
 
 def task_conflict(response, error=None):
@@ -38,6 +30,7 @@ def task_conflict(response, error=None):
     error.status_code = 409
     error.whale_retry_after = response.headers.get('Retry-After')
     error.whale_code = ''
+    error.whale_conflict_code = ''
     try:
         body = response.json()
     except ValueError:
@@ -45,10 +38,71 @@ def task_conflict(response, error=None):
     if isinstance(body, dict):
         detail = body.get('error')
         for code in (body.get('code'), detail.get('code') if isinstance(detail, dict) else detail):
-            if code in ('live_results_pending', 'task_lease_lost'):
+            if (isinstance(code, str) and 1 <= len(code) <= 80
+                    and code.isascii() and code.replace('_', '').isalnum() and code.lower() == code):
+                error.whale_conflict_code = code
+            if code in ('live_results_pending', 'live_results_evidence_invalid', 'task_lease_lost'):
                 error.whale_code = code
                 break
     return error
+
+
+def collector_response(path, response):
+    try:
+        data = response.json()
+    except ValueError:
+        data = None
+    if path.startswith('/v1/collection/tasks/') and path.endswith(('/heartbeat', '/complete', '/fail')):
+        _, task_id, action = path.rsplit('/', 2)
+        valid = response.status_code == 200 and isinstance(data, dict)
+        if valid and action == 'heartbeat':
+            valid = (data.get('task_id') == task_id
+                     and data.get('control_signal', data.get('control')) in ('none', 'pause', 'cancel', 'stop'))
+        elif valid:
+            task = data.get('task')
+            statuses = ('succeeded',) if action == 'complete' else ('failed', 'pending')
+            valid = isinstance(task, dict) and task.get('id') == task_id and task.get('status') in statuses
+        if not valid:
+            raise ProductError('middle_transport_unknown', '中台任务回执未确认，保留原任务等待核验', 503)
+    if not isinstance(data, (dict, list)):
+        raise ProductError('middle_invalid_response', '中台采集响应无效', 503)
+    return data
+
+
+def live_retry_pending(state, now):
+    for field in ('delivery_retry_at', 'completion_retry_at'):
+        if state.get(field) and datetime.fromisoformat(state[field]) > now:
+            return True
+        state.pop(field, None)
+    return False
+
+
+def defer_live_retry(state, error, now):
+    status = getattr(error, 'status_code', None)
+    code = getattr(error, 'whale_code', '')
+    if status in (401, 403):
+        raise ProductError('middle_entitlement_denied', '中台拒绝当前任务的采集授权', 503) from None
+    if status == 409 and code == 'live_results_evidence_invalid':
+        raise ProductError(code, '中台无法确认本次任务的固定版本证据', 502) from None
+    if status == 409 and code == 'live_results_pending':
+        field = 'completion_retry_at'
+        hint = getattr(error, 'whale_retry_after', None)
+    elif (status in (408, 429) or isinstance(status, int) and 500 <= status < 600
+          or isinstance(error, (requests.Timeout, requests.ConnectionError))
+          or getattr(error, 'code', '') in ('middle_rate_limited', 'middle_transport_unknown')):
+        field = 'delivery_retry_at'
+        hint = getattr(error, 'retry_after', None)
+    else:
+        return False
+    delay = retry_delay(2, hint, minimum=5, now=now)
+    state[field] = (now + timedelta(seconds=delay)).isoformat()
+    return True
+
+
+def record_ingest_backpressure(collector, ingest_class, response):
+    if response.status_code in (429, 503):
+        delay = retry_delay(1, response.headers.get('Retry-After'), minimum=5)
+        collector._ingest_guard.defer(ingest_class, delay)
 
 
 def receipt_query(row):
@@ -60,7 +114,7 @@ def receipt_query(row):
     return query
 
 
-def ingest_batches(items, size=50, max_bytes=1_000_000):
+def ingest_batches(items, size=50, max_bytes=1_000_000, *, item_payload=None):
     """Split receipts or documents so a 100-link query cannot exceed the
     platform body limit. A single oversized item is still sent alone so the
     failure is explicit instead of silently dropping it."""
@@ -72,8 +126,9 @@ def ingest_batches(items, size=50, max_bytes=1_000_000):
         limit = 50
     batch, used = [], 2
     for item in items:
+        payload = item_payload(item) if item_payload else item
         try:
-            weight = len(json.dumps(item, ensure_ascii=True, default=str).encode())
+            weight = len(json.dumps(payload, ensure_ascii=True, default=str).encode())
         except (TypeError, ValueError):
             weight = 0
         if batch and (len(batch) >= limit or used + 2 + weight > max_bytes):
@@ -87,6 +142,19 @@ def ingest_batches(items, size=50, max_bytes=1_000_000):
         yield batch
 
 
+def live_receipt_batches(state, size):
+    previous = state.get('receipts') or state.get('delivery_receipts') or []
+    if previous and len(previous) != len(state['messages']):
+        raise ValueError('Saved processing receipt count differs')
+    rows = []
+    for index, message in enumerate(state['messages']):
+        source = message['source']
+        payload = dict(dataset_id=message['dataset_id'], source=source)
+        rows.append(dict(payload=payload, dataset_id=message['dataset_id'], record_key=source['source_record_key'],
+                         receipt=previous[index] if previous else None))
+    yield from ingest_batches(rows, min(size, 100) if type(size) is int else 50, item_payload=receipt_query)
+
+
 def processing_receipts(rows, response):
     entries=response.get('receipts') if isinstance(response,dict) else None
     if not isinstance(entries,list) or len(entries)!=len(rows):raise ValueError('Incomplete processing receipt batch')
@@ -95,18 +163,110 @@ def processing_receipts(rows, response):
         query=receipt_query(row)
         if not isinstance(entry,dict) or any(entry.get(k)!=v for k,v in query.items()):
             raise ValueError('Processing receipt scope differs')
-        if entry.get('status') not in {'unknown','pending','queued','retrying','failed','accepted','duplicate'}:
+        if entry.get('status') not in ('unknown','pending','queued','retrying','failed','accepted','duplicate'):
             raise ValueError('Unknown processing receipt status')
         previous=row.get('receipt') or {}
         if any(k in entry and (not isinstance(entry[k],str) or len(entry[k])>256)
                for k in ('receipt_id','document_id','version_id','persisted_at')):
             raise ValueError('Invalid processing receipt identity fields')
-        for field in ('document_id','version_id'):
-            if previous.get(field) and entry.get(field) and previous[field]!=entry[field]:
+        if previous.get('status') in ('accepted', 'duplicate'):
+            if entry['status'] not in ('accepted', 'duplicate') or any(
+                    previous.get(field) and previous[field] != entry.get(field)
+                    for field in (*query, 'document_id', 'version_id')):
                 raise ValueError('Processing receipt version identity differs')
         # Do not persist arbitrary response fields or error text.
         result.append({k:entry[k] for k in (*query,'status','receipt_id','document_id','version_id','persisted_at') if k in entry})
     return result
+
+
+def confirmed_receipt(receipt):
+    return (receipt.get('status') in ('accepted', 'duplicate')
+            and all(isinstance(receipt.get(field), str) and receipt[field].strip()
+                    for field in ('document_id', 'version_id')))
+
+
+def read_live_receipts(collector, state, size, save):
+    """Checkpoint confirmed events separately until every message has a fixed version."""
+    receipts = []
+    count = len(state['messages'])
+    previous = state.get('delivery_receipts') or [None] * count
+    for chunk in live_receipt_batches(state, size):
+        response = collector.post('/v1/ingest/receipts', [receipt_query(row) for row in chunk])
+        entries = processing_receipts(chunk, response)
+        offset = len(receipts)
+        receipts.extend(entries)
+        if state.get('receipts'):
+            continue
+        if len(receipts) == count and all(map(confirmed_receipt, receipts)):
+            state.pop('delivery_receipts', None)
+            continue
+        fixed = [entry if confirmed_receipt(entry) else None for entry in entries]
+        if fixed != previous[offset:len(receipts)]:
+            previous[offset:len(receipts)] = fixed
+            state['delivery_receipts'] = previous
+            save()
+    return receipts
+
+
+def live_upload_batch(state, receipts):
+    messages = state['messages']
+    if 'image_partial' in state:
+        from .image_delivery import image_upload_batch
+        return image_upload_batch(messages, receipts)
+    return [message for message, receipt in zip(messages, receipts, strict=True)
+            if receipt['status'] == 'unknown']
+
+
+def check_bulk_admission(messages, results):
+    if not isinstance(results, list) or len(results) != len(messages):
+        raise ProductError('middle_invalid_response', '中台批量入库回执数量不匹配', 502)
+    for result in results:
+        status = result.get('receipt_status', result.get('status')) if isinstance(result, dict) else None
+        if status == 'rejected':
+            raise ProductError('middle_ingest_rejected', '中台拒绝批次中的记录', 503)
+        if status not in ('queued', 'accepted', 'duplicate'):
+            raise ProductError('middle_invalid_response', '中台批量入库回执状态无效', 502)
+
+
+def upload_live_messages(collector, config, messages, *, before_submit=None):
+    def submit(chunk):
+        if len(chunk) == 1 and len(json.dumps(chunk, default=str).encode()) > 1_000_000:
+            raise ProductError('middle_ingest_rejected', '单条网页观察超出中台上传限制', 503)
+        try:
+            collector.preflight_ingest(chunk, ingest_class='realtime')
+        except ProductError as error:
+            if getattr(error, 'status_code', None) != 413 or len(chunk) < 2:
+                raise
+        else:
+            if before_submit is not None:
+                before_submit()
+            response = collector.session.post(collector.base_url + '/v1/documents/bulk',
+                json=chunk, headers={'Authorization': 'Bearer ' + config.whale_collector_api_key,
+                                     'X-Ingest-Class': 'realtime'}, timeout=20, allow_redirects=False)
+            status = response.status_code
+            if status in (200, 202):
+                try:
+                    results = response.json()
+                except ValueError:
+                    raise ProductError('middle_invalid_response', '中台批量入库响应无效', 502) from None
+                check_bulk_admission(chunk, results)
+                return
+            if status in (401, 403):
+                raise ProductError('middle_entitlement_denied', '中台拒绝当前任务的采集授权', 503)
+            if status in (400, 422) or status == 413 and len(chunk) == 1:
+                raise ProductError('middle_ingest_rejected', '中台拒绝入库，请检查任务契约与上传大小', 503)
+            if status != 413:
+                record_ingest_backpressure(collector, 'realtime', response)
+                error = ProductError('middle_ingest_' + str(status), '中台入库尚未确认', 503)
+                error.status_code = status
+                error.retry_after = response.headers.get('Retry-After')
+                raise error
+        middle = len(chunk) // 2
+        submit(chunk[:middle])
+        submit(chunk[middle:])
+
+    for chunk in ingest_batches(messages, getattr(config, 'whale_ingest_batch_size', 50)):
+        submit(chunk)
 
 
 def canonical_hash(value):
@@ -230,6 +390,8 @@ def task_spec(task, config, *, source=None):
         opts['trends_time_range'] = p['trends_time_range']
     opts = options(opts)
     opts['customer_private'] = True
+    if source == 'google_web':
+        opts['web_max_items'] = p['max_items']
     if source == 'google_images':
         opts['image_max_items'] = p['max_items']
     return dict(keywords=[query.strip()], sources=[source], options=opts, urls=[],
@@ -278,16 +440,16 @@ class WhaleLinkClient:
             headers['X-Ingest-Class']=ingest_class
         r=self.session.post(self.base_url+path,json=payload,
                             headers=headers,timeout=20,allow_redirects=False)
+        if path == '/v1/documents/bulk':
+            record_ingest_backpressure(self, ingest_class or 'normal', r)
         if r.status_code == 409:
             raise task_conflict(r)
         if not 200 <= r.status_code < 300:
             e=RuntimeError('Whale HTTP '+str(r.status_code));e.status_code=r.status_code
             e.retry_after=r.headers.get('Retry-After');raise e
-        return r.json()
+        return collector_response(path, r)
     def preflight_ingest(self, messages, *, ingest_class):
-        from .middle_ingest_guard import IngestGuard
-        guard = self.__dict__.setdefault('_ingest_guard', IngestGuard())
-        guard.check(self.session, self.base_url, self.config.whale_collector_api_key,
+        self._ingest_guard.check(self.session, self.base_url, self.config.whale_collector_api_key,
                                  messages, ingest_class)
     def register(self):
         if self.source == 'google_images':

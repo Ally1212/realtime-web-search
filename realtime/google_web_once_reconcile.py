@@ -12,7 +12,7 @@ from uuid import UUID
 
 from .google_data import digest
 from .google_serp_delivery import saved_web_run_message,with_search_snapshot_text
-from .google_web_once import web_plan
+from .google_web_once import verify_acknowledgment, web_plan
 from .google_whale_readback import ReadbackTarget
 
 
@@ -84,8 +84,8 @@ def inspect_journal(directory, *, expected_manifest_hash, reader):
         for k in ('source_platform','source_name','source_record_key')})
     if any(receipt.get(k)!=v for k,v in query.items()):
         raise ValueError('receipt event differs')
+    verify_acknowledgment(ack, receipt)
     for key in ('document_id','version_id'):
-        if ack.get(key) and receipt.get(key)!=ack[key]:raise ValueError('receipt version differs')
         if state.get('target',{}).get(key) and receipt.get(key)!=state['target'][key]:
             raise ValueError('previously pinned target differs')
     status=receipt.get('status')

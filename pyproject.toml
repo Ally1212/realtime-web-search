@@ -30,6 +30,13 @@ build-backend = "setuptools.build_meta"
 [tool.setuptools.packages.find]
 include = ["realtime*"]
 
+[tool.setuptools.package-data]
+realtime = [
+  "api-guide.md",
+  "assets/*.css", "assets/*.html", "assets/*.js", "assets/*.json", "assets/*.txt",
+  "data/google_web_keyword_labels.json", "data/google_web_keyword_labels.README.md",
+]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 norecursedirs = ["state", "output", ".venv", ".git"]

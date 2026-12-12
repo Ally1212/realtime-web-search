@@ -19,7 +19,7 @@ def test_missing_task_on_heartbeat_releases_the_local_claim():
     runner = DirectTasks.__new__(DirectTasks)
     runner.base, runner.collector = MagicMock(), Mock()
     runner.platform = 'google_search'
-    state = {'task': {'id': 'ctask_old'}, 'stage': 'claimed'}
+    state = {'task': {'id': 'ctask_old', 'payload': {'deadline_at': '2099-01-01T00:00:00Z'}}, 'stage': 'claimed'}
     runner.ready_task = Mock(return_value={'state': state})
     runner.save = Mock()
     missing = RuntimeError('task no longer exists')
@@ -57,7 +57,7 @@ def test_image_request_and_task_keep_distinct_platform_and_bounded_depth():
     assert request['source_platforms'] == ['google_search']
     assert request['max_items'] == 20
     payload = dict(query='battery',region='US',language='en',max_items=20,
-                   live_query_id='lq_abc',resource_kind='content',
+                   live_query_id='lq_abc',resource_kind='content',deadline_at='2099-01-01T00:00:00Z',
                    conditions=[dict(fact_type='other',name='searchflow_vertical',op='eq',value='images')])
     task = dict(dataset_id='social_media_raw',source_platform='google_search',task_type='live_query',payload=payload)
     spec = task_spec(task, config(), source='google_images')
@@ -104,7 +104,8 @@ def test_configured_deep_image_request_and_pinned_delivery(tmp_path, monkeypatch
     assert request['max_items'] == 100
     task = dict(dataset_id='social_media_raw', source_platform='google_search', task_type='live_query',
                 payload=dict(query='battery', region='US', language='en', max_items=100,
-                             live_query_id='lq_abc', resource_kind='content', conditions=image_conditions()))
+                             live_query_id='lq_abc', resource_kind='content', conditions=image_conditions(),
+                             deadline_at='2099-01-01T00:00:00Z'))
     assert task_spec(task, config(), source='google_images')['options']['image_max_items'] == 100
 
     original = row()
@@ -303,7 +304,7 @@ def test_missing_image_metadata_is_not_invented():
 def test_image_collector_can_accept_asset_task_but_web_cannot():
     task = dict(dataset_id='social_media_raw',source_platform='google_search',task_type='live_query',
                 required_capabilities=['identity','assets'], payload=dict(query='battery',region='US',language='en',
-                max_items=20,live_query_id='lq_abc',resource_kind='content',
+                max_items=20,live_query_id='lq_abc',resource_kind='content',deadline_at='2099-01-01T00:00:00Z',
                    conditions=[dict(fact_type='other',name='searchflow_vertical',op='eq',value='images')]))
     assert task_spec(task,config(), source='google_images')['sources'] == ['google_images']
     task['source_platform'] = 'google_search'
@@ -320,6 +321,7 @@ def test_images_reuse_google_platform_with_explicit_vertical_condition():
 def test_image_task_cannot_lose_vertical_or_run_as_web():
     from realtime.middle_collector import live_payload
     payload = dict(query='battery', max_items=20,live_query_id='lq_abc',resource_kind='content',
+                   deadline_at='2099-01-01T00:00:00Z',
                    conditions=[dict(fact_type='other',name='searchflow_vertical',op='eq',value='images')])
     assert live_payload(payload,source='google_images')['sources'] == ['google_images']
     with pytest.raises(ValueError):
@@ -371,7 +373,8 @@ def test_shared_google_claim_routes_by_owned_task_not_iteration_order():
     from realtime.middle_live_runtime import owned_claim_job
     task=dict(id='task_images',dataset_id='social_media_raw',source_platform='google_search',task_type='live_query',
               required_capabilities=['identity','title','condition:other'],payload=dict(query='battery',region='US',language='en',
-              max_items=20,live_query_id='lq_images',resource_kind='content',conditions=[dict(fact_type='other',name='searchflow_vertical',op='eq',value='images')]))
+              max_items=20,live_query_id='lq_images',resource_kind='content',deadline_at='2099-01-01T00:00:00Z',
+              conditions=[dict(fact_type='other',name='searchflow_vertical',op='eq',value='images')]))
     web=dict(id='web',parameters=dict(source='google_web',query='battery',region='US',language='en'),response=dict(middle_query_id='lq_web',platform_task_ids=['task_web']))
     images=dict(id='images',parameters=dict(source='google_images',query='battery',region='US',language='en'),response=dict(middle_query_id='lq_images',platform_task_ids=['task_images']))
     assert owned_claim_job(task,[web,images],config()) is images
@@ -402,6 +405,7 @@ def test_claimed_image_is_persisted_for_image_job_when_web_iteration_claims_it()
     p=dict(source='google_images',query='battery',region='US',language='en')
     task=dict(id='task_images',dataset_id='social_media_raw',source_platform='google_search',task_type='live_query',
               payload=dict(query='battery',region='US',language='en',max_items=20,live_query_id='lq_images',resource_kind='content',
+              deadline_at='2099-01-01T00:00:00Z',
               conditions=[dict(fact_type='other',name='searchflow_vertical',op='eq',value='images')]))
     target=dict(id='images',parameters=p,response=dict(middle_query_id='lq_images',platform_task_ids=['task_images']))
     runner=object.__new__(LiveRunner);runner.source='google_web';runner.config=config()

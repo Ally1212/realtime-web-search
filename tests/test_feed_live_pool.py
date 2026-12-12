@@ -45,7 +45,7 @@ def database():
 
 @pytest.mark.parametrize("platform", ["google_news", "google_trends"])
 def test_hundred_tasks_overlap_then_release_one_slot(database, platform):
-    collector = Mock()
+    collector = Mock(agent_id="test-agent")
     collector.post.return_value = {"tasks": []}
     runner = Mock(collector=collector)
     direct = DirectTasks(database, collector, source=platform)
@@ -89,6 +89,27 @@ def test_hundred_tasks_overlap_then_release_one_slot(database, platform):
     assert len(started) == 101
     with database.connect() as db:
         assert db.execute("SELECT count(*) AS count FROM sf_middle_direct_tasks WHERE status='succeeded'").fetchone()["count"] == 101
+
+
+@pytest.mark.parametrize("platform", ["google_news", "google_trends"])
+def test_foreign_leases_do_not_block_claims_or_resume(database, platform):
+    collector = Mock(agent_id="test-agent")
+    collector.post.return_value = {"tasks": []}
+    runner = Mock(collector=collector)
+    direct = DirectTasks(database, collector, source=platform)
+    scheduler = FeedLivePool(runner, direct, 1)
+    with database.connect() as db:
+        db.execute("""INSERT INTO sf_middle_direct_tasks(task_id,source_platform,state)
+            VALUES ('foreign', %s, '{"task":{"id":"foreign","leased_by":"other"}}')""", (platform,))
+        db.execute("""INSERT INTO sf_jobs(id,status,parameters,response,deadline_at)
+            VALUES (1,'running',jsonb_build_object('provider','middle','source',%s::text),
+                    '{"task":{"id":"foreign-job","leased_by":"other"}}', now() + interval '1 minute')""",
+                   (platform,))
+    executor = Mock()
+    scheduler.tick(executor)
+    executor.submit.assert_not_called()
+    collector.heartbeat.assert_called_once_with(0)
+    assert collector.post.call_args.args[1]["limit"] == 1
 
 
 @pytest.mark.parametrize("platform", ["google_news", "google_trends"])

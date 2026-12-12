@@ -118,9 +118,10 @@ class MiddlePlatformTests(unittest.TestCase):
                              (403, 'middle_entitlement_denied'), (404, 'not_found'),
                              (409, 'middle_not_ready'), (429, 'middle_rate_limited'), (302, 'middle_unavailable')):
             with self.subTest(status=status):
+                client = MiddlePlatformClient('https://middle.test', 'server-secret', session=self.session)
                 self.session.request.return_value = response(status, {'message': 'server-secret'})
                 with self.assertRaises(ProductError) as caught:
-                    self.client.create('tenant-a', {'query': 'battery'}, 'retry-1')
+                    client.create('tenant-a', {'query': 'battery'}, 'retry-1')
                 self.assertEqual(caught.exception.code, code)
                 self.assertNotIn('server-secret', str(caught.exception))
 
@@ -131,6 +132,71 @@ class MiddlePlatformTests(unittest.TestCase):
         self.assertEqual(caught.exception.code, 'middle_transport_unknown')
         self.assertNotIn('server-secret', str(caught.exception))
         self.session.request.assert_called_once()
+
+    def test_throttled_requests_do_not_block_workers_or_replay_post(self):
+        from unittest.mock import patch
+        for status, code in ((429, 'middle_rate_limited'), (503, 'middle_unavailable')):
+            with self.subTest(status=status), patch('realtime.middle_platform_client.time.sleep') as sleep, \
+                    patch('realtime.middle_platform_client.time.monotonic', return_value=100) as clock:
+                client = MiddlePlatformClient('https://middle.test', 'secret', session=self.session)
+                self.session.reset_mock()
+                limited = response(status, {})
+                limited.headers = {'Retry-After': '40'}
+                self.session.request.side_effect = [limited, response(200, envelope())]
+                with self.assertRaises(ProductError) as first:
+                    client.create('tenant-a', {'query': 'battery'}, 'retry-1')
+                self.assertEqual(first.exception.code, code)
+                self.assertEqual(first.exception.retry_after, 40)
+                clock.return_value = 117
+                with self.assertRaises(ProductError) as second:
+                    client.status('live-1')
+                self.assertEqual(second.exception.code, code)
+                self.assertEqual(second.exception.retry_after, 23)
+                self.session.request.assert_called_once()
+                clock.return_value = 140
+                self.assertEqual(client.status('live-1')['platform_status'], 'pending')
+                self.assertEqual(self.session.request.call_count, 2)
+                sleep.assert_not_called()
+
+    def test_missing_or_invalid_retry_header_backs_off_until_a_successful_response(self):
+        from unittest.mock import patch
+        with patch('realtime.middle_platform_client.time.monotonic', return_value=100) as clock, \
+                patch('realtime.middle_platform_client.time.sleep') as sleep:
+            unavailable = response(503, {})
+            unavailable.headers = {}
+            limited = response(429, {})
+            limited.headers = {'Retry-After': 'invalid'}
+            self.session.request.side_effect = [unavailable, limited, response(200, envelope()), unavailable]
+            for instant, expected_delay, expected_calls, code in (
+                    (100, 5, 1, 'middle_unavailable'), (104, 1, 1, 'middle_unavailable'),
+                    (105, 10, 2, 'middle_rate_limited'), (114, 1, 2, 'middle_rate_limited')):
+                clock.return_value = instant
+                with self.assertRaises(ProductError) as error:
+                    self.client.status('live-1')
+                self.assertEqual(error.exception.code, code)
+                self.assertEqual(error.exception.retry_after, expected_delay)
+                self.assertEqual(self.session.request.call_count, expected_calls)
+            clock.return_value = 115
+            self.assertEqual(self.client.status('live-1')['platform_status'], 'pending')
+            clock.return_value = 120
+            with self.assertRaises(ProductError) as restarted:
+                self.client.status('live-1')
+            self.assertEqual(restarted.exception.retry_after, 5)
+            self.assertEqual(self.session.request.call_count, 4)
+            sleep.assert_not_called()
+
+    def test_fallback_cap_does_not_shorten_server_retry_window(self):
+        from unittest.mock import patch
+        limited = response(429, {})
+        self.session.request.return_value = limited
+        with patch('realtime.middle_platform_client.time.monotonic', return_value=100) as clock:
+            for delay in (5, 10, 20, 40, 60, 60, 120):
+                limited.headers = {'Retry-After': '120'} if delay == 120 else {}
+                with self.assertRaises(ProductError) as error:
+                    self.client.status('live-1')
+                self.assertEqual(error.exception.retry_after, delay)
+                clock.return_value += delay
+            self.assertEqual(self.session.request.call_count, 7)
 
     def test_invalid_sources_parameters_and_retry_keys_fail_before_network(self):
         for payload in ({'query': 'x', 'source': 'google_images'}, {'query': 'x', 'source': 'google_news'},

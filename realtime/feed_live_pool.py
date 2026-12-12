@@ -57,12 +57,13 @@ class FeedLivePool:
             website = db.execute("""
                 SELECT * FROM sf_jobs
                  WHERE parameters->>'provider'='middle' AND parameters->>'source'=%s
+                   AND coalesce(response #>> '{task,leased_by}', '') IN ('', %s)
                    AND (status IN ('queued','running') OR
                         (status='cancelled' AND response ? 'middle_query_id'
                          AND response->>'stage' IS DISTINCT FROM 'cancelled_synced'))
                  ORDER BY (response ? 'task') DESC NULLS LAST, created_at, id
                  LIMIT %s
-            """, (self.platform, self.lanes * 2)).fetchall()
+            """, (self.platform, self.runner.collector.agent_id, self.lanes * 2)).fetchall()
             direct = db.execute("""
                 SELECT task_id, state->>'stage' AS stage,
                        (coalesce((state->>'retry_at')::timestamptz, now()) <= now()
@@ -70,8 +71,9 @@ class FeedLivePool:
                             AND coalesce((state->>'feed_lease_renew_at')::timestamptz, now()) <= now())) AS ready
                   FROM sf_middle_direct_tasks
                  WHERE source_platform=%s AND status='running'
+                   AND coalesce(state #>> '{task,leased_by}', '') IN ('', %s)
                  ORDER BY updated_at, task_id
-            """, (self.platform,)).fetchall()
+            """, (self.platform, self.runner.collector.agent_id)).fetchall()
         return website, direct
 
     def claim(self, available):

@@ -19,19 +19,23 @@ from itertools import cycle
 from pathlib import Path
 from uuid import uuid4
 
+import requests
 from psycopg.types.json import Jsonb
 from .config import Config
 from .product import ProductStore, ProductError, now
-from .middle_platform_client import SearchMiddlePlatformClient, SOURCE_PLATFORMS
-from .middle_collector import DEADLINE_ERRORS, collection_deadline, delivery_deadline, mark_live_submission
+from .middle_platform_client import SearchMiddlePlatformClient, SOURCE_PLATFORMS, poll_live_status, verify_live_results
+from .middle_collector import DEADLINE_ERRORS, check_claim_agent, collection_deadline, delivery_deadline, mark_live_submission
 from .google_whale_readback import WhaleReadbackClient, ReadbackTarget
 from .google_data import digest
 from .google_serp_domains import annotate
 from .image_collection_config import DEFAULT_IMAGE_LIMIT, DEEP_IMAGE_LIMIT
 from .image_backoff import IMAGE_DELIVERY_RESERVE_SECONDS, ImageRateWait, check_image_backoff
-from .image_delivery import image_records, merge_image_records, image_upload_batch
+from .image_delivery import image_records, merge_image_records
 from .customer_data import project
-from .middle_ingest import WhaleLinkClient, link_message, receipt_query, processing_receipts, task_spec, collector_capabilities, ingest_batches
+from .middle_ingest import (
+    WhaleLinkClient, link_message, read_live_receipts, task_spec, collector_capabilities,
+    confirmed_receipt, defer_live_retry, live_retry_pending, live_upload_batch, upload_live_messages,
+)
 from .campaign_store import CampaignStore
 from .serp_worker import run_serp_campaign
 from .serp_fields import public_fields, result_items, normalize_serp_url
@@ -324,6 +328,11 @@ def collection_result(state, document_ids):
             coverage = record_coverage
         if coverage:
             result.update(collection_coverage=coverage, stop_reason=coverage.get('stop_reason'))
+            if ('web_partial' in state and type(coverage.get('requested_max_items')) is int
+                    and all(receipt.get('status') in ('accepted', 'duplicate') for receipt in state.get('receipts', []))):
+                from .web_quantity_policy import delivery_summary
+                result.update(delivery_summary(coverage['requested_max_items'], len(document_ids),
+                    stop_reason=coverage.get('stop_reason'), scope_complete=coverage.get('scope_complete') is True))
             if 'web_partial' in state and coverage.get('scope_complete') is False:
                 result['partial'] = True
     return result
@@ -471,25 +480,39 @@ class LiveRunner:
 
     def save(self, job, state, *, collected_record=None):
         with self.store.base.connect() as db:
-            db.execute("""UPDATE sf_jobs SET response=%s,status=CASE WHEN status='queued' THEN 'running' ELSE status END
-                WHERE id=%s AND (status IN('queued','running') OR (status='cancelled' AND %s))""",
-                       (Jsonb(state), job['id'], bool(state.get('middle_query_id'))))
+            saved = db.execute("""UPDATE sf_jobs SET response=%s,
+                status=CASE WHEN status='queued' THEN 'running' ELSE status END
+                WHERE id=%s AND (status IN('queued','running') OR
+                    (status='cancelled' AND %s AND NOT coalesce(response ? 'middle_query_id', false)))
+                RETURNING status""", (Jsonb(state), job['id'], bool(state.get('middle_query_id')))).fetchone()
+            if not saved or saved['status'] != 'running':
+                return False
             if collected_record is not None:
                 from .google_serp_query import publish_collected_result
                 publish_collected_result(self.store.base, job['id'], collected_record, db=db)
                 if state.get('realtime_prepared') and state.get('local_campaign_id'):
                     db.execute("UPDATE campaigns SET status='paused' WHERE id=%s AND status='active'",
                                (state['local_campaign_id'],))
+            return True
 
     def heartbeat(self, job, state):
-        current = self.store.job(job['account_id'], str(job['id']))
+        with self.store.base.connect() as db:
+            current = db.execute('SELECT status FROM sf_jobs WHERE account_id=%s AND id=%s',
+                                 (job['account_id'], job['id'])).fetchone()
+        if not current or current['status'] not in ('queued', 'running', 'cancelled'):
+            raise ProductError('cancelled', '本次任务已经结束', 409)
         if current['status'] == 'cancelled':
             self.middle.cancel(state['middle_query_id'])
             self.stop_campaign(state)
             raise ProductError('cancelled', '中台请求已取消', 409)
         delivery_deadline(state)
-        result = self.collector.post('/v1/collection/tasks/'+state['platform_task_ids'][0]+'/heartbeat',
-                                     dict(agent_id=self.collector.agent_id))
+        try:
+            result = self.collector.post('/v1/collection/tasks/'+state['platform_task_ids'][0]+'/heartbeat',
+                                         dict(agent_id=self.collector.agent_id))
+        except RuntimeError as exc:
+            if getattr(exc, 'status_code', None) == 409:
+                self.release_claim(job, state)
+            raise
         # A platform control signal is not permission to finish a cancelled task.
         if result.get('control_signal', result.get('control')) in ('cancel', 'stop', 'pause'):
             raise ProductError('middle_controlled', '中台任务已暂停或取消', 409)
@@ -497,6 +520,15 @@ class LiveRunner:
         if direct is not None:
             direct.renew_keywords()
             direct.renew_other_keywords()
+
+    def release_claim(self, job, state):
+        state.pop('task', None)
+        state['middle_claim_waiting'] = True
+        self.save(job, state)
+
+    def query_status(self, job, state, *, renew=True):
+        return poll_live_status(state, lambda: self.middle.status(state['middle_query_id']),
+                                renew=(lambda: self.heartbeat(job, state)) if renew else None)
 
     def fail_collection(self, job, state, code):
         try:
@@ -866,31 +898,7 @@ class LiveRunner:
         # No global uploads flag and no unrelated outbox: only this owned batch.
         # Large 100-link queries must be split so the platform does not reject
         # the whole batch with HTTP 413.
-        size = getattr(getattr(self, 'config', None), 'whale_ingest_batch_size', 50)
-        for chunk in ingest_batches(state['messages'], size):
-            self.upload_batch(chunk, before_submit=before_submit)
-
-    def upload_batch(self, chunk, *, before_submit=None):
-        if len(chunk) == 1 and len(json.dumps(chunk, default=str).encode()) > 1_000_000:
-            raise ProductError('middle_ingest_rejected', '单条网页观察超出中台上传限制', 503)
-        self.collector.preflight_ingest(chunk, ingest_class='realtime')
-        if before_submit is not None:
-            before_submit()
-        r = self.collector.session.post(self.collector.base_url+'/v1/documents/bulk',
-                json=chunk, headers={'Authorization':'Bearer '+self.config.whale_collector_api_key,
-                                     'X-Ingest-Class':'realtime'}, timeout=20, allow_redirects=False)
-        if r.status_code == 413 and len(chunk) > 1:
-            middle = len(chunk) // 2
-            self.upload_batch(chunk[:middle], before_submit=before_submit)
-            self.upload_batch(chunk[middle:], before_submit=before_submit)
-            return
-        if r.status_code in (400,401,403,413):
-            raise ProductError('middle_ingest_rejected', '中台拒绝入库，请检查任务契约与上传大小', 503)
-        if r.status_code not in (200, 202):
-            raise ProductError('middle_ingest_'+str(r.status_code), '中台入库尚未确认', 503)
-        response = r.json()
-        if not isinstance(response, list) or len(response) != len(chunk):
-            raise ValueError('Bulk response length differs')
+        upload_live_messages(self.collector, self.config, state['messages'], before_submit=before_submit)
 
     def claim_website_task(self, job, state, fast_path):
         with self.lease_capacity.claim_slot() if self.lease_capacity is not None else nullcontext(True) as available:
@@ -908,6 +916,7 @@ class LiveRunner:
                     self.save(job, state)
                 return False
             task = claimed[0]
+            check_claim_agent(task, self.collector.agent_id)
             try:
                 collection_deadline(task.get('payload'))
             except ProductError as exc:
@@ -947,8 +956,11 @@ class LiveRunner:
             if not defer_readback:
                 self.finish_readback(job, state)
             return
+        status = None
         if state.get('receipts') and job['status'] != 'cancelled':
-            status = self.middle.status(state['middle_query_id'])
+            status = self.query_status(job, state)
+            if status is None:
+                return
             if status['platform_status'] in ('succeeded', 'partial'):
                 self.authorize_readback(job, state, defer_readback=defer_readback)
                 return
@@ -1045,8 +1057,10 @@ class LiveRunner:
         if (fast_path and state.get('platform_status') in ('pending', 'collecting')
                 and not state.get('receipts') and not claim_waiting):
             status = state
-        else:
-            status = self.middle.status(state['middle_query_id'])
+        elif status is None:
+            status = self.query_status(job, state)
+            if status is None:
+                return
             if fast_path:
                 state.pop('middle_claim_waiting', None)
                 state.pop('middle_status_check_at', None)
@@ -1071,14 +1085,9 @@ class LiveRunner:
                 return
             if prepare_only:
                 return
-            try: self.heartbeat(job, state)
-            except RuntimeError as exc:
-                if getattr(exc,'status_code',None)==409:
-                    state.pop('task',None)
-                    if fast_path:
-                        state['middle_claim_waiting'] = True
-                    self.save(job,state)
-                raise
+            self.heartbeat(job, state)
+            if live_retry_pending(state, now()):
+                return
             if not state.get('messages'):
                 if state.get('collection_retry_at', 0) > time.time():
                     return
@@ -1134,52 +1143,78 @@ class LiveRunner:
                     # Persist the result before opening an ingest slot.
                     return
             self.heartbeat(job,state)
-            rows=[dict(payload=m, dataset_id=m['dataset_id'], record_key=m['source']['source_record_key']) for m in state['messages']]
-            entries=[]
-            size = getattr(getattr(self, 'config', None), 'whale_ingest_batch_size', 50)
-            for chunk in ingest_batches(rows, size):
-                entries += processing_receipts(
-                    chunk, self.collector.post('/v1/ingest/receipts', [receipt_query(r) for r in chunk]))
-            if any(e['status']=='failed' for e in entries):
-                raise ProductError('middle_persistence_failed','中台持久化失败',503)
-            if any(e['status'] in ('unknown',) for e in entries):
-                if time.time() >= delivery_deadline(state):
-                    return
-                batch = image_upload_batch(state['messages'], entries) if 'image_partial' in state else state['messages']
-                def before_submit():
-                    mark_live_submission(state)
-                    self.save(job, state)
-                self.upload({**state, 'messages': batch}, before_submit=before_submit)
-                return
-            if any(e['status'] not in ('accepted','duplicate') for e in entries): return
-            state['receipts']=entries;self.save(job,state)
-            self.heartbeat(job,state)
-            ids=list(dict.fromkeys(e['document_id'] for e in entries))
-            result = collection_result(state, ids)
             try:
-                self.collector.post('/v1/collection/tasks/'+state['platform_task_ids'][0]+'/complete',
-                    dict(agent_id=self.collector.agent_id,collected_count=len(entries),
-                         ingested_count=sum(e['status']=='accepted' for e in entries),
-                         duplicate_count=sum(e['status']=='duplicate' for e in entries),
-                         cursor=state['local_campaign_id'],result=result))
-            except RuntimeError as exc:
-                if getattr(exc,'status_code',None)==400:
-                    raise ProductError('middle_completion_invalid', '中台完成校验失败，已停止重试', 503) from None
-                raise
-            status=self.middle.status(state['middle_query_id'])
+                if not self.deliver(job, state):
+                    return
+            except (RuntimeError, ProductError, requests.RequestException) as exc:
+                if getattr(exc, 'whale_code', '') == 'task_lease_lost':
+                    if state.get('task'):
+                        self.release_claim(job, state)
+                    return
+                if not defer_live_retry(state, exc, now()):
+                    raise
+                self.save(job, state)
+                return
+            status = self.query_status(job, state, renew=False)
         if status['platform_status'] not in ('succeeded','partial'): return
         self.authorize_readback(job, state, defer_readback=defer_readback)
 
+    def deliver(self, job, state):
+        size = getattr(getattr(self, 'config', None), 'whale_ingest_batch_size', 50)
+        entries = read_live_receipts(self.collector, state, size, lambda: self.save(job, state))
+        if any(entry['status'] == 'failed' for entry in entries):
+            raise ProductError('middle_persistence_failed', '中台持久化失败', 503)
+        if any(entry['status'] == 'unknown' for entry in entries):
+            if time.time() >= delivery_deadline(state):
+                return False
+            batch = live_upload_batch(state, entries)
+            def before_submit():
+                mark_live_submission(state)
+                if self.save(job, state) is False:
+                    raise ProductError('cancelled', '任务已结束，停止中台上传', 409)
+            self.upload({**state, 'messages': batch}, before_submit=before_submit)
+            return False
+        if not all(map(confirmed_receipt, entries)):
+            return False
+        state['receipts'] = entries
+        self.save(job, state)
+        self.heartbeat(job, state)
+        ids = list(dict.fromkeys(entry['document_id'] for entry in entries))
+        result = collection_result(state, ids)
+        try:
+            self.collector.post('/v1/collection/tasks/' + state['platform_task_ids'][0] + '/complete',
+                dict(agent_id=self.collector.agent_id, collected_count=len(entries),
+                     ingested_count=sum(entry['status'] == 'accepted' for entry in entries),
+                     duplicate_count=sum(entry['status'] == 'duplicate' for entry in entries),
+                     cursor=state['local_campaign_id'], result=result))
+        except RuntimeError as exc:
+            if getattr(exc, 'status_code', None) == 400:
+                raise ProductError('middle_completion_invalid', '中台完成校验失败，已停止重试', 503) from None
+            raise
+        return True
+
     def authorize_readback(self, job, state, *, defer_readback=False):
-        results=self.middle.results_page(state['middle_query_id'],limit=100)
-        returned={i['document'].get('ID',i['document'].get('id')) for i in results['items']}
-        if returned != {e['document_id'] for e in state['receipts']}:
-            raise ValueError('Consumer live result identity differs')
+        try:
+            verify_live_results(self.middle, state['middle_query_id'], state['receipts'])
+        except (ValueError, KeyError, TypeError) as exc:
+            if not self.reject_readback(job, state, exc):
+                raise
+            return
         if defer_readback:
             state['stage'] = 'readback_pending'
             self.save(job, state)
             return
         self.finish_readback(job, state)
+
+    def reject_readback(self, job, state, error):
+        denied = getattr(error, 'code', '') in ('not_authorized', 'middle_unauthorized', 'middle_entitlement_denied')
+        if not denied and (not job.get('deadline_at') or job['deadline_at'] > now()):
+            return False
+        state.update(stage='readback_failed', download_ready=False, readback_verified=False)
+        reason = 'middle_entitlement_denied' if denied else 'middle_readback_failed'
+        if self.store.finish(job['id'], 'failed', state, reason):
+            self.stop_campaign(state, 'failed')
+        return True
 
     def finish_readback(self, job, state):
         if job.get('payload_deferred'):
@@ -1187,7 +1222,13 @@ class LiveRunner:
             if job['status'] != 'running':
                 return
             state = job['response']
-        record=verified_record(self.reader,state,self.config.whale_dataset_id,self.config.whale_source_platform,batch=True)
+        try:
+            record = verified_record(self.reader, state, self.config.whale_dataset_id,
+                                     self.config.whale_source_platform, batch=True)
+        except (ValueError, KeyError, TypeError) as exc:
+            if not self.reject_readback(job, state, exc):
+                raise
+            return
         response=dict(provider='middle',middle_query_id=state['middle_query_id'],
                       platform_task_ids=state['platform_task_ids'],readback_verified=True,
                       download_ready=True,stage='readback_verified',middle_record=record,
@@ -1200,7 +1241,6 @@ class LiveRunner:
     def advance_owned(self, job):
         # Each worker owns its HTTP session, while Consumer requests retain
         # the existing platform pacing and the dispatcher alone claims tasks.
-        import requests
         if job.get('payload_deferred'):
             job = self.load_step_job(job)
             if job['status'] != 'running':
@@ -1221,6 +1261,7 @@ class LiveRunner:
         if isinstance(exc, ProductError) and exc.code in (
                 'middle_unauthorized','middle_entitlement_denied','middle_credit_required',
                 'middle_persistence_failed','middle_empty_results','middle_completion_invalid','middle_ingest_rejected',
+                'live_results_evidence_invalid',
                 *DEADLINE_ERRORS):
             current = self.store.job(job['account_id'], str(job['id']))
             state = current['response'] or {}
@@ -1402,7 +1443,7 @@ class LiveRunner:
                         queue_expires_at,idempotency_key,
                         EXISTS(SELECT 1 FROM sf_google_realtime_serp_runs r WHERE r.job_id=sf_jobs.id
                             AND r.account_id=sf_jobs.account_id) AS serp_run,
-                        response - 'messages' - 'receipts' AS response,
+                        response - 'messages' - 'receipts' - 'delivery_receipts' AS response,
                         (response ? 'messages' OR response ? 'receipts') AS payload_deferred
                         FROM sf_jobs WHERE parameters->>'provider'='middle'
                         AND coalesce(parameters->>'source','google_web')=ANY(%s)
@@ -1429,7 +1470,7 @@ class LiveRunner:
                         if maps is not None:
                             from .maps_worker import active_maps_load
 
-                            load += active_maps_load(self.store.base)
+                            load += active_maps_load(self.store.base, agent_id=self.collector.agent_id)
                         self.collector.heartbeat(load)
                         next_heartbeat = time.monotonic() + 15
                     except Exception as exc:
@@ -1465,7 +1506,7 @@ class LiveRunner:
                     state = job['response'] or {}
                     if job['id'] in collecting or delivery and delivery[0] == job['id']:
                         continue
-                    if job['status'] == 'running' and job['deadline_at'] > now() and state.get('stage') == 'readback_pending':
+                    if job['status'] == 'running' and state.get('stage') == 'readback_pending':
                         if delivery is None and job['id'] not in retry_delivery_at:
                             delivery = (job['id'], pool.submit(runner.finish_readback, job, state))
                         continue
@@ -1480,7 +1521,8 @@ class LiveRunner:
                             if admissions >= MAX_WEB_ADMISSIONS_PER_TICK:
                                 continue
                             admissions += 1
-                        if lanes > 1 and job['status'] == 'running' and state.get('task') and job['deadline_at'] > now():
+                        if (lanes > 1 and job['status'] == 'running' and state.get('task')
+                                and (job['deadline_at'] > now() or (state.get('persistence_deadline_at') or 0) > time.time())):
                             ingest = bool(job.get('payload_deferred'))
                             if (len(collecting) + int(direct_dispatch is not None) < lanes and job['id'] not in retry_collection_at
                                     and (not ingest or running_ingest < MAX_PARALLEL_INGEST_STEPS)):

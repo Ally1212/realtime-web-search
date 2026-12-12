@@ -4,7 +4,11 @@ import threading
 import requests
 from .google_whale_readback import WhaleReadbackClient
 from .middle_maps_contract import CAPABILITIES, MAPS_MESSAGE_BUDGET
-from .middle_ingest import processing_receipts, receipt_query, task_conflict
+from .middle_ingest import (
+    check_bulk_admission, collector_response, confirmed_receipt, read_live_receipts, record_ingest_backpressure,
+    task_conflict,
+)
+from .middle_retry import retry_after_seconds
 from .product import ProductError
 
 
@@ -50,41 +54,31 @@ class MapsCollector:
                                          timeout=20, allow_redirects=False)
         except requests.RequestException:
             raise ProductError('middle_transport_unknown', '中台采集请求结果未知，保留原事件等待核验', 503) from None
+        if path == '/v1/documents/bulk':
+            record_ingest_backpressure(self, 'realtime' if realtime else ingest_class or 'normal', response)
         if response.status_code in (401, 403):
             raise ProductError('middle_entitlement_denied', '地图采集端未获授权', 503)
+        if path == '/v1/documents/bulk' and response.status_code in (400, 422):
+            error = ProductError('middle_ingest_rejected', '中台拒绝地图入库批次', 502)
+            error.status_code = response.status_code
+            raise error
         if response.status_code == 429:
             error = ProductError('middle_rate_limited', '地图采集端请求限流', 429)
-            from email.utils import parsedate_to_datetime
-            from datetime import datetime, timezone
-            import math
-            value = response.headers.get('Retry-After', '5')
-            try:
-                delay = float(value)
-            except (TypeError, ValueError):
-                try:
-                    delay = (parsedate_to_datetime(value) - datetime.now(timezone.utc)).total_seconds()
-                except (TypeError, ValueError, OverflowError):
-                    delay = 5
-            error.retry_after = max(1, delay) if math.isfinite(delay) else 5
+            error.retry_after = max(1, retry_after_seconds(response.headers.get('Retry-After'), default=5))
             raise error
         if response.status_code not in (200, 201, 202):
             error = ProductError('middle_collector_failed', '地图采集端请求未成功', 503)
             if response.status_code == 409:
                 raise task_conflict(response, error)
             error.status_code = response.status_code
+            if response.status_code == 503:
+                from .middle_ingest import retry_delay
+                error.retry_after = retry_delay(1, response.headers.get('Retry-After'), minimum=5)
             raise error
-        try:
-            data = response.json()
-        except ValueError:
-            raise ProductError('middle_invalid_response', '中台采集响应无效', 503) from None
-        if not isinstance(data, (dict, list)):
-            raise ProductError('middle_invalid_response', '中台采集响应无效', 503)
-        return data
+        return collector_response(path, response)
 
     def preflight_ingest(self, messages, *, ingest_class):
-        from .middle_ingest_guard import IngestGuard
-        guard = self.__dict__.setdefault('_ingest_guard', IngestGuard())
-        guard.check(self.session, self.base_url, self._key, messages, ingest_class)
+        self._ingest_guard.check(self.session, self.base_url, self._key, messages, ingest_class)
 
     def register(self):
         if not self.manage_agent:
@@ -133,21 +127,21 @@ class MapsCollector:
 
     def upload_realtime(self, messages, *, before_submit=None):
         data = self.post('/v1/documents/bulk', messages, realtime=True, before_submit=before_submit)
-        if not isinstance(data, list) or len(data) != len(messages):
-            raise ProductError('middle_invalid_response', '地图入库接收回执不完整', 503)
+        check_bulk_admission(messages, data)
         # Bulk acceptance is not persistence. The phase runner polls receipts.
         return data
 
 
-def persist_places(collector, messages, *, allow_submit=True, before_submit=None):
+def persist_places(collector, messages, *, allow_submit=True, before_submit=None, state=None, save=None):
     """Submit unknown events in bounded batches and return only fixed receipts."""
     if not messages:
         return []
-    rows = [dict(payload=m, dataset_id=m['dataset_id'], record_key=m['source']['source_record_key'])
-            for m in messages]
+    if state is None:
+        state = dict(messages=messages)
     try:
-        receipts = processing_receipts(
-            rows, collector.post('/v1/ingest/receipts', [receipt_query(row) for row in rows]))
+        receipts = read_live_receipts(collector, state, 100, save or (lambda: None))
+    except ProductError:
+        raise
     except ValueError as exc:
         raise ProductError('maps_invalid_receipts', '地点入库回执与本次提交不一致', 502) from exc
     if any(r['status'] == 'failed' for r in receipts):
@@ -157,15 +151,25 @@ def persist_places(collector, messages, *, allow_submit=True, before_submit=None
         if receipt['status'] != 'unknown':
             continue
         length = len(json.dumps(message).encode()) + (2 if batch else 0)
+        if not batch and size + length > MAPS_MESSAGE_BUDGET:
+            raise ProductError('maps_snapshot_too_large', '单个地图地点超过中台上传限制', 502)
         if len(batch) == 25 or size + length > MAPS_MESSAGE_BUDGET:
             break
         batch.append(message)
         size += length
-    if batch and allow_submit:
-        collector.upload_realtime(batch, before_submit=before_submit)
+    while batch and allow_submit:
+        try:
+            collector.upload_realtime(batch, before_submit=before_submit)
+            break
+        except ProductError as error:
+            if getattr(error, 'status_code', None) != 413:
+                raise
+            if len(batch) == 1:
+                raise ProductError('maps_snapshot_too_large', '中台拒绝单个地图地点的上传大小', 502) from None
+            batch = batch[:len(batch) // 2]
     if any(r['status'] not in ('accepted', 'duplicate') for r in receipts):
         return None
-    if (any(not r.get('document_id') or not r.get('version_id') for r in receipts)
+    if (not all(map(confirmed_receipt, receipts))
             or len({r['document_id'] for r in receipts}) != len(messages)):
         raise ProductError('maps_invalid_receipts', '每个地图地点必须对应独立文档和固定版本', 502)
     return receipts

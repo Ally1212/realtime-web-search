@@ -10,7 +10,7 @@ from .product import ProductError
 
 class IngestGuard:
     def __init__(self):
-        self.lock = threading.Lock()
+        self.locks = {kind: threading.Lock() for kind in ('normal', 'realtime')}
         self.backlog = {}
 
     @staticmethod
@@ -57,17 +57,27 @@ class IngestGuard:
             error.status_code, error.retry_after = 503, 5
             raise error from None
 
+    def defer(self, ingest_class, delay):
+        with self.locks[ingest_class]:
+            previous = self.backlog.get(ingest_class, {}).get('next_check_at', 0)
+            self.backlog[ingest_class] = dict(next_check_at=max(previous, time.monotonic() + delay),
+                                              available=False, accepting=False)
+
     def check(self, session, base_url, key, messages, ingest_class):
-        if ingest_class not in ('normal', 'realtime'):
+        if ingest_class not in self.locks:
             raise ValueError('Unsupported ingest class')
         headers = {'Authorization': 'Bearer ' + key, 'X-Ingest-Class': ingest_class}
-        with self.lock:
+        with self.locks[ingest_class]:
             current = time.monotonic()
             saved = self.backlog.get(ingest_class)
             if saved is None or current >= saved['next_check_at']:
                 self.backlog[ingest_class] = dict(next_check_at=current + 5, available=False, accepting=False)
-                result = self.response(self.request(session.get, base_url + '/v1/ingest/backlog',
-                    headers=headers, timeout=20, allow_redirects=False))
+                try:
+                    result = self.response(self.request(session.get, base_url + '/v1/ingest/backlog',
+                        headers=headers, timeout=20, allow_redirects=False))
+                except ProductError as error:
+                    self.backlog[ingest_class]['next_check_at'] = time.monotonic() + getattr(error, 'retry_after', 5)
+                    raise
                 admission = result.get('admission')
                 if (result.get('class') != ingest_class or not isinstance(admission, dict)
                         or type(admission.get('available')) is not bool
@@ -80,8 +90,13 @@ class IngestGuard:
                 error.status_code = 503
                 error.retry_after = max(5, saved['next_check_at'] - time.monotonic())
                 raise error
-        result = self.response(self.request(session.post, base_url + '/v1/documents/validate', json=messages,
-            headers=headers, timeout=20, allow_redirects=False))
+        try:
+            result = self.response(self.request(session.post, base_url + '/v1/documents/validate', json=messages,
+                headers=headers, timeout=20, allow_redirects=False))
+        except ProductError as error:
+            if getattr(error, 'status_code', None) in (429, 503):
+                self.defer(ingest_class, error.retry_after)
+            raise
         if result.get('valid') is not True:
             error = ProductError('middle_ingest_rejected',
                 '中台数据预检拒绝该批次，未正式提交 ' + self.rejection_summary(result), 422)

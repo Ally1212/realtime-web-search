@@ -155,8 +155,8 @@ class WebsiteCollectionRecoveryTests(unittest.TestCase):
         def recover(job, state):
             state['messages'] = [{'dataset_id': 'dataset', 'source': {'source_record_key': 'record'}}]
         runner.collect.side_effect = recover
-        with patch('realtime.middle_live_runtime.receipt_query', return_value={}), \
-             patch('realtime.middle_live_runtime.processing_receipts', return_value=[{'status': 'unknown'}]):
+        with patch('realtime.middle_ingest.receipt_query', return_value={}), \
+             patch('realtime.middle_ingest.processing_receipts', return_value=[{'status': 'unknown'}]):
             runner.advance(job)
         before_submit = runner.upload.call_args.kwargs['before_submit']
         self.assertTrue(callable(before_submit))
@@ -189,8 +189,8 @@ class WebsiteCollectionRecoveryTests(unittest.TestCase):
         def recover(job,state):
             state['messages']=[{'dataset_id':'dataset','source':{'source_record_key':'record'}}]
         runner.collect.side_effect=recover
-        with patch('realtime.middle_live_runtime.receipt_query',return_value={}), \
-             patch('realtime.middle_live_runtime.processing_receipts',return_value=[{'status':'unknown'}]):
+        with patch('realtime.middle_ingest.receipt_query',return_value={}), \
+             patch('realtime.middle_ingest.processing_receipts',return_value=[{'status':'unknown'}]):
             runner.advance(job)
         self.assertEqual(runner.collect.call_count,2)
         before_submit = runner.upload.call_args.kwargs['before_submit']

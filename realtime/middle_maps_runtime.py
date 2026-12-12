@@ -3,14 +3,17 @@ from copy import deepcopy
 from datetime import datetime, timezone
 import json
 import time
-from .middle_collector import DEADLINE_ERRORS, collection_deadline, delivery_deadline, mark_live_submission
+from .middle_collector import DEADLINE_ERRORS, check_claim_agent, collection_deadline, delivery_deadline, mark_live_submission
 from .middle_maps_contract import (
     CAPABILITIES, MAPS_MESSAGE_BUDGET, bound_maps_parameters, place_delivery, task_parameters, query_snapshot,
     snapshot_message, snapshot_place, snapshot_places,
 )
 from .middle_maps_collector import persist_places
-from .middle_ingest import receipt_query, processing_receipts
+from .middle_ingest import defer_live_retry, live_retry_pending, receipt_query, processing_receipts
+from .middle_platform_client import poll_live_status, verify_live_results
 from .product import ProductError
+
+TERMINAL_STATUSES = ('succeeded', 'partial', 'failed', 'canceled')
 
 
 class MapsPhases:
@@ -29,6 +32,16 @@ class MapsPhases:
 
     def advance(self, job, saved_state, *, prepare_only=False):
         state = deepcopy(saved_state or {})
+        try:
+            return self._advance(job, state, prepare_only=prepare_only)
+        except ProductError as exc:
+            if getattr(exc, 'whale_code', '') != 'task_lease_lost' or not state.get('task'):
+                raise
+            state.pop('task')
+            self.save(job, state)
+            return None
+
+    def _advance(self, job, state, *, prepare_only):
         if not state.get('middle_query_id'):
             if self.manage_agent:
                 self.collector.register()
@@ -38,10 +51,20 @@ class MapsPhases:
         if self.manage_agent:
             self.collector.heartbeat(1)
         expected_parameters = bound_maps_parameters(job['parameters'], state)
-        status = self.middle.status_for_request(state['middle_query_id'], expected_parameters)
+        status = poll_live_status(state, lambda: self.middle.status_for_request(
+            state['middle_query_id'], expected_parameters), renew=lambda: self.task_heartbeat(state['platform_task_ids'][0]))
+        if status is None:
+            return None
+        if status['platform_status'] in TERMINAL_STATUSES and state.get('platform_status') != status['platform_status']:
+            state['platform_status'] = status['platform_status']
+            self.save(job, state)
         if status['platform_status'] in ('failed', 'canceled'):
             raise ProductError(state.get('collection_error') or 'middle_maps_failed', '中台地图查询已失败或取消', 502)
-        if not state.get('task'):
+        terminal = status['platform_status'] in ('succeeded', 'partial')
+        if terminal and not (('messages' in state and 'receipts' in state)
+                             or (state.get('message') and state.get('receipt'))):
+            raise ProductError('middle_snapshot_mismatch', '中台地图任务缺少原始交付回执', 502)
+        if not state.get('task') and not terminal:
             tasks = self.collector.post('/v1/collection/tasks/claim', dict(
                 agent_id=self.collector.agent_id, supported_task_types=['live_query'],
                 supported_platforms=['google_maps'], supported_dataset_ids=['google_maps_raw'],
@@ -49,6 +72,7 @@ class MapsPhases:
             if not tasks:
                 return None
             task = tasks[0]
+            check_claim_agent(task, self.collector.agent_id)
             if (task.get('id') != state['platform_task_ids'][0] and getattr(self, 'direct', None) is not None):
                 self.direct.accept(task)
                 return None
@@ -56,10 +80,10 @@ class MapsPhases:
                             task_id=state['platform_task_ids'][0], expected_parameters=expected_parameters)
             state['task'] = task
             self.save(job, state)
-        if prepare_only:
+        if prepare_only and not terminal:
             return None
         task_id = state['platform_task_ids'][0]
-        if status['platform_status'] not in ('succeeded', 'partial'):
+        if not terminal:
             try:
                 delivery_deadline(state)
             except ProductError as exc:
@@ -67,7 +91,7 @@ class MapsPhases:
                     raise
                 state.update(collection_error=exc.code, stage='collection_failed')
                 self.save(job, state)
-        if state.get('collection_error'):
+        if state.get('collection_error') and not terminal:
             # Persisted before notifying the platform: unknown fail responses
             # must never cause a new paid/provider search on restart.
             self.collector.post('/v1/collection/tasks/' + task_id + '/fail', dict(
@@ -122,11 +146,19 @@ class MapsPhases:
                 return None
             state['stage'] = 'ingest_pending'
             self.save(job, state)
-        if status['platform_status'] not in ('succeeded', 'partial'):
+        if not terminal:
             self.task_heartbeat(task_id)
-        if 'messages' in state:
-            return self.advance_places(job, state, task_id, status['platform_status'])
-        return self.advance_snapshot(job, state, task_id, status['platform_status'])
+            if live_retry_pending(state, datetime.now(timezone.utc)):
+                return None
+        try:
+            if 'messages' in state:
+                return self.advance_places(job, state, task_id, status['platform_status'])
+            return self.advance_snapshot(job, state, task_id, status['platform_status'])
+        except ProductError as exc:
+            if terminal or not defer_live_retry(state, exc, datetime.now(timezone.utc)):
+                raise
+            self.save(job, state)
+            return None
 
     def advance_places(self, job, state, task_id, status):
         messages = state['messages']
@@ -136,7 +168,7 @@ class MapsPhases:
                 mark_live_submission(state)
                 self.save(job, state)
             receipts = persist_places(self.collector, messages, allow_submit=time.time() < deadline,
-                                      before_submit=before_submit)
+                                      before_submit=before_submit, state=state, save=lambda: self.save(job, state))
             if receipts is None:
                 return None
             state.update(receipts=receipts, stage='completion_pending')
@@ -146,35 +178,15 @@ class MapsPhases:
         if status not in ('succeeded', 'partial'):
             delivery_deadline(state)
             from .middle_live_runtime import collection_result
-            try:
-                self.collector.post('/v1/collection/tasks/' + task_id + '/complete', dict(
-                    agent_id=self.collector.agent_id, collected_count=len(messages),
-                    ingested_count=sum(r['status'] == 'accepted' for r in receipts),
-                    duplicate_count=sum(r['status'] == 'duplicate' for r in receipts),
-                    result=collection_result(state, ids)))
-            except ProductError as exc:
-                if getattr(exc, 'whale_code', '') != 'live_results_pending':
-                    raise
+            self.collector.post('/v1/collection/tasks/' + task_id + '/complete', dict(
+                agent_id=self.collector.agent_id, collected_count=len(messages),
+                ingested_count=sum(r['status'] == 'accepted' for r in receipts),
+                duplicate_count=sum(r['status'] == 'duplicate' for r in receipts),
+                result=collection_result(state, ids)))
             return None
 
         query_id = state['middle_query_id']
-        remaining = set(ids)
-        cursor = None
-        seen_cursors = set()
-        while True:
-            page = self.middle.results_page(query_id, cursor=cursor, limit=100)
-            returned = [item['document'].get('id', item['document'].get('ID')) for item in page['items']]
-            if len(set(returned)) != len(returned) or not remaining.issuperset(returned):
-                raise ProductError('middle_snapshot_mismatch', '地图实时查询出现额外或重复文档', 502)
-            remaining.difference_update(returned)
-            cursor = page.get('next_cursor')
-            if not cursor:
-                break
-            if cursor in seen_cursors or not returned:
-                raise ProductError('middle_snapshot_mismatch', '地图实时查询分页异常', 502)
-            seen_cursors.add(cursor)
-        if remaining:
-            raise ProductError('middle_snapshot_mismatch', '地图实时查询缺少回执对应的地点文档', 502)
+        verify_live_results(self.middle, query_id, receipts)
 
         verified = state.get('verified_place_count', 0)
         if (len(receipts) != len(messages) or len(set(ids)) != len(ids)
@@ -254,10 +266,7 @@ class MapsPhases:
                 duplicate_count=int(receipt['status'] == 'duplicate'),
                 result=collection_result(state, [receipt['document_id']])))
             return None
-        results = self.middle.results_page(state['middle_query_id'])
-        ids = {r['document'].get('id', r['document'].get('ID')) for r in results['items']}
-        if results.get('next_cursor') or ids != {receipt['document_id']}:
-            raise ProductError('middle_snapshot_mismatch', '地图实时查询结果与回执不一致', 502)
+        verify_live_results(self.middle, state['middle_query_id'], [receipt])
         payload = self.middle.read_snapshot(receipt['document_id'], receipt['version_id'],
                     expected_payload=message['content']['platform_payload'],
                     expected_hash=message['source']['payload_hash'])
@@ -288,7 +297,7 @@ def process_middle_pending(base, phases, *, limit=1, rows=None, prepare_only=Fal
             started = job.get('started_at') or job['created_at']
             if (datetime.now(timezone.utc) - started).total_seconds() > 1800:
                 state = job.get('middle_state') or {}
-                if state.get('middle_query_id'):
+                if state.get('middle_query_id') and state.get('platform_status') not in TERMINAL_STATUSES:
                     phases.middle.cancel(state['middle_query_id'])
                 store.finish(job, error='middle_maps_deadline_exceeded')
                 continue
@@ -318,7 +327,7 @@ def process_middle_pending(base, phases, *, limit=1, rows=None, prepare_only=Fal
                 store.save_middle_state(job, state)
                 continue
             state = store_middle_state(base, job)
-            if state.get('middle_query_id'):
+            if state.get('middle_query_id') and state.get('platform_status') not in TERMINAL_STATUSES:
                 phases.middle.cancel(state['middle_query_id'])
             store.finish(job, error=exc.code)
 

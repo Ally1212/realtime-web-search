@@ -107,6 +107,35 @@ from realtime.product import ProductError
 
 
 class DirectStateTests(unittest.TestCase):
+    def test_collectors_require_the_original_task_and_expected_control_or_terminal_state(self):
+        from realtime.config import Config
+        from realtime.middle_ingest import WhaleLinkClient
+        from realtime.middle_maps_collector import MapsCollector
+
+        session = Mock()
+        clients = [WhaleLinkClient(Config(whale_collector_api_key='test'), session=session),
+                   MapsCollector('https://middle.test', 'test', session=session)]
+        for client in clients:
+            for action, body in (
+                    ('heartbeat', {'task_id': 'other', 'control_signal': 'none'}),
+                    ('heartbeat', {'task_id': 'task', 'control_signal': 'unknown'}),
+                    ('complete', {}),
+                    ('complete', {'task': {'id': 'other', 'status': 'succeeded'}}),
+                    ('complete', {'task': {'id': 'task', 'status': 'running'}}),
+                    ('fail', {'task': {'id': 'other', 'status': 'failed'}})):
+                with self.subTest(client=type(client).__name__, action=action, body=body):
+                    session.post.reset_mock()
+                    session.post.return_value = Mock(status_code=200, json=Mock(return_value=body))
+                    with self.assertRaises(ProductError) as raised:
+                        client.post('/v1/collection/tasks/task/' + action, {})
+                    self.assertEqual(raised.exception.code, 'middle_transport_unknown')
+                    session.post.assert_called_once()
+            session.post.return_value = Mock(status_code=200, json=Mock(side_effect=ValueError('private')))
+            with self.assertRaises(ProductError) as malformed:
+                client.post('/v1/collection/tasks/task/complete', {})
+            self.assertEqual(malformed.exception.code, 'middle_transport_unknown')
+            self.assertNotIn('private', str(malformed.exception))
+
     def test_collector_transports_preserve_documented_conflict_and_retry_after(self):
         from realtime.config import Config
         from realtime.middle_ingest import WhaleLinkClient
@@ -157,13 +186,14 @@ class DirectStateTests(unittest.TestCase):
             'stop_reason': 'partial_failure', 'interruption_code': 'google_captcha',
             'page_budget': 11, 'failed_pages': [3, 7, 11], 'missing_pages': [3, 7, 11],
         }}}
-        with patch('realtime.middle_direct.processing_receipts', return_value=[self.receipt('accepted')]):
+        with patch('realtime.middle_ingest.processing_receipts', return_value=[self.receipt('accepted')]):
             runtime.advance(state)
         result = next(c.args[1]['result'] for c in runtime.collector.post.call_args_list
                       if c.args[0].endswith('/complete'))
         self.assertEqual(result['document_ids'], ['doc'])
         self.assertEqual(result['returned_count'], 1)
         self.assertTrue(result['partial'])
+        self.assertFalse(result['scope_complete'])
         self.assertEqual(result['collection_coverage']['requested_max_items'], 100)
         self.assertEqual(result['collection_coverage']['failed_pages'], [3, 7, 11])
         self.assertEqual(result['collection_coverage']['interruption_code'], 'google_captcha')
@@ -188,7 +218,7 @@ class DirectStateTests(unittest.TestCase):
         coverage = dict(requested_max_items=100, entity_unit='trend_series', delivered_entities=1,
                         point_count=93, stop_reason='trend_series_collected')
         state['messages'][0]['content']['platform_payload'] = {'record': {'collection_coverage': coverage}}
-        with patch('realtime.middle_direct.processing_receipts', return_value=[self.receipt('accepted')]):
+        with patch('realtime.middle_ingest.processing_receipts', return_value=[self.receipt('accepted')]):
             runtime.advance(state)
         completion = next(c.args[1] for c in runtime.collector.post.call_args_list if c.args[0].endswith('/complete'))
         self.assertEqual(completion['collected_count'], 1)
@@ -375,6 +405,155 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
 
     def task(self):
         return dict(id='ctask_direct',task_type='live_query',dataset_id='social_media_raw',source_platform='google_search',required_capabilities=['identity','title'],payload=dict(resource_kind='content',live_query_id='lq_direct',query='energy',region='US',language='en',max_items=2,deadline_at=(datetime.now(timezone.utc)+timedelta(minutes=5)).isoformat()))
+
+    def test_partial_http_admission_recovers_from_sql_and_verifies_both_versions(self):
+        import requests
+        from realtime.google_whale_readback import WhaleReadbackClient
+        from realtime.middle_ingest import WhaleLinkClient
+        from realtime.middle_live_runtime import verified_record
+        from tests.test_middle_keyword import fixture_server
+
+        config = replace(self.runtime.config, whale_collector_api_key='fixture-writer', whale_agent_id='agent')
+        submissions, persisted, completions, access = [], {}, [], []
+
+        def route(path, body, auth):
+            access.append((path, auth))
+            if path == '/v1/ingest/backlog':
+                return 200, {'class': 'realtime', 'admission': dict(available=True, accepting=True)}
+            if path == '/v1/documents/validate':
+                return 200, dict(valid=True, results=[dict(index=index, valid=True) for index in range(len(body))])
+            if path == '/v1/ingest/receipts':
+                return 200, dict(receipts=[dict(query, **persisted.get(query['source_record_key'], dict(status='unknown')))
+                                           for query in body])
+            if path == '/v1/documents/bulk':
+                submissions.append(body)
+                index = len(submissions)
+                persisted[body[0]['source']['source_record_key']] = dict(
+                    status='accepted', document_id=f'doc-{index}', version_id=f'version-{index}')
+                if index == 1:
+                    return 429, dict(code='ingest_overloaded')
+                return 200, [dict(receipt_status='queued', document_id='provisional', version_id='provisional')]
+            if path.endswith('/complete'):
+                completions.append(body)
+                return 200, {'task': {'id': 'ctask_direct', 'status': 'succeeded'}}
+            if path.endswith('/heartbeat'):
+                return 200, {'task_id': 'ctask_direct', 'control_signal': 'none'}
+            if path == '/v1/documents/batch-get':
+                return 200, dict(documents=[dict(document_id=identity, document=dict(
+                    id=identity, dataset_id=config.whale_dataset_id, source_platform='google_search',
+                    current_version_id='newer', external_content_id=message['content']['external_content_id']))
+                    for identity, message in zip(body['document_ids'], submissions[0], strict=True)])
+            if path == '/v1/versions/batch-get':
+                return 200, dict(versions=[dict(pair, version=pair, platform_payload=message['content']['platform_payload'])
+                                            for pair, message in zip(body['items'], submissions[0], strict=True)])
+            return 404, {}
+
+        def collect(campaign_id, config, **options):
+            self.console.record(campaign_id, source='google_web', provider='openserp', query='energy', page=1,
+                language='en', elapsed_seconds=.1, classification='results', http_status=200,
+                response=dict(organic_results=[dict(link=f'https://example.org/{index}', title=f'Title {index}',
+                                                    position=index) for index in (1, 2)]))
+            return ()
+
+        def saved():
+            with self.base.connect() as database:
+                return database.execute('SELECT status,state FROM sf_middle_direct_tasks').fetchone()
+
+        with fixture_server(Mock(route=route)) as base, requests.Session() as session:
+            def start():
+                collector = WhaleLinkClient(config, session=session, source='google_web')
+                collector.base_url = base
+                return DirectTasks(self.base, collector, source='google_web', config=config)
+
+            runtime = start()
+            self.assertTrue(runtime.accept(self.task()))
+            with patch('realtime.serp_worker.run_serp_campaign', side_effect=collect) as search:
+                runtime.poll(allow_claim=False)
+                checkpoint = saved()['state']
+                self.assertIn('ingest_started_at', checkpoint)
+                resume_at = datetime.fromisoformat(checkpoint['delivery_retry_at'])
+                restarted = start()
+                restarted.poll(allow_claim=False)
+                self.assertEqual(len(submissions), 1)
+                with patch('realtime.middle_direct.datetime', wraps=datetime) as clock:
+                    clock.now.return_value = resume_at + timedelta(seconds=1)
+                    restarted.poll(allow_claim=False)
+                    self.assertEqual(submissions, [checkpoint['messages'], checkpoint['messages'][1:]])
+                    self.assertEqual(completions, [])
+                    restarted.poll(allow_claim=False)
+                search.assert_called_once()
+            final = saved()
+            self.assertEqual(final['status'], 'succeeded')
+            self.assertEqual(len(completions), 1)
+            self.assertEqual(completions[0]['result']['document_ids'], ['doc-1', 'doc-2'])
+            state = dict(final['state'], middle_query_id='lq_direct', platform_task_ids=['ctask_direct'])
+            reader = WhaleReadbackClient('https://fixture.test', 'fixture-reader', session=session)
+            reader.base_url = base
+            verified = verified_record(reader, state, config.whale_dataset_id, batch=True)
+            self.assertEqual([proof['version_id'] for proof in verified['middle_versions']], ['version-1', 'version-2'])
+            self.assertTrue(all('platform_payload_hash' in proof['verified_hashes'] for proof in verified['middle_versions']))
+            self.assertTrue(all(auth == ('Bearer fixture-reader' if path.endswith('/batch-get') else 'Bearer fixture-writer')
+                                for path, auth in access))
+
+    def test_revoked_authorization_stops_io_until_a_new_valid_claim(self):
+        task = self.task()
+        self.runtime.accept(task)
+        denied = RuntimeError('sensitive')
+        denied.status_code = 403
+        self.collector.post.side_effect = denied
+        self.runtime.poll(allow_claim=False)
+        self.runtime.poll(allow_claim=False)
+        self.collector.post.assert_called_once()
+        with self.base.connect() as database:
+            stored = database.execute('SELECT status,state FROM sf_middle_direct_tasks').fetchone()
+        self.assertEqual(stored['status'], 'authorization_denied')
+        self.assertNotIn('sensitive', str(stored))
+        with self.assertRaisesRegex(ValueError, 'agent'):
+            self.runtime.accept(dict(task, leased_by='another-agent'))
+        self.assertFalse(self.runtime.has_ready())
+        self.assertTrue(self.runtime.accept(task))
+        self.assertTrue(self.runtime.has_ready())
+
+    def test_other_agent_tasks_neither_run_nor_block_local_claims_after_restart(self):
+        foreign = dict(self.task(), leased_by='other-agent')
+        self.runtime.save(dict(task=foreign, stage='ingest_pending'))
+        self.assertFalse(self.runtime.has_ready())
+        self.assertFalse(self.runtime.poll(allow_claim=False, task_id=foreign['id']))
+        self.collector.post.assert_not_called()
+        self.collector.heartbeat.assert_not_called()
+        self.assertFalse(self.runtime.poll(allow_claim=True))
+        self.collector.post.assert_called_once()
+        self.assertEqual(self.collector.post.call_args.args[0], '/v1/collection/tasks/claim')
+        self.assertEqual(self.collector.post.call_args.args[1]['agent_id'], 'agent')
+        with self.base.connect() as database:
+            stored = database.execute('SELECT state, status FROM sf_middle_direct_tasks').fetchone()
+        self.assertEqual(stored, dict(state=dict(task=foreign, stage='ingest_pending'), status='running'))
+        self.assertTrue(self.runtime.accept(dict(foreign, leased_by='agent')))
+        self.assertTrue(self.runtime.has_ready())
+
+    def test_late_live_worker_cannot_overwrite_a_reclaimed_task(self):
+        from realtime.middle_keyword_runtime import LeaseLost
+        until = datetime.now(timezone.utc) + timedelta(minutes=1)
+        task = dict(self.task(), leased_by='agent', leased_until=until.isoformat())
+        self.runtime.accept(task)
+        replacement = dict(task, leased_until=(until + timedelta(minutes=1)).isoformat())
+        self.assertTrue(self.runtime.accept(replacement))
+        with self.assertRaises(LeaseLost):
+            self.runtime.save(dict(task=task, stage='failed'), 'failed')
+        with self.base.connect() as database:
+            self.assertEqual(self.runtime.ready_task(database)['state']['task'], replacement)
+
+    def test_delivery_cooldown_keeps_other_live_tasks_schedulable(self):
+        first = self.task()
+        second = dict(self.task(), id='ctask_next')
+        self.runtime.save(dict(task=first, stage='ingest_pending',
+                               delivery_retry_at=(datetime.now(timezone.utc) + timedelta(minutes=1)).isoformat()))
+        self.runtime.save(dict(task=second, stage='claimed'))
+        self.collector.post.return_value = {}
+        self.runtime.poll(allow_claim=False)
+        self.collector.post.assert_called_once_with('/v1/collection/tasks/ctask_direct/heartbeat', {'agent_id': 'agent'})
+        with self.base.connect() as database:
+            self.assertEqual(self.runtime.ready_task(database)['state']['task']['id'], second['id'])
 
     def keyword_runtime(self):
         config = replace(self.runtime.config, whale_source_platform='google_news',
@@ -1312,7 +1491,7 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
         receipts = [dict(status='accepted', document_id=f'doc_{page}', version_id=f'ver_{page}')
                     for page in range(1, 12)]
         with patch('realtime.serp_worker.run_serp_campaign', side_effect=recover) as run, \
-             patch('realtime.middle_direct.processing_receipts', return_value=receipts):
+             patch('realtime.middle_ingest.processing_receipts', return_value=receipts):
             self.assertTrue(restarted.poll(allow_claim=False))
             run.assert_called_once()
         with self.base.connect() as db:
@@ -1351,7 +1530,7 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
 
         receipts = [dict(status='accepted', document_id=f'doc_{i}', version_id=f'ver_{i}') for i in range(100)]
         with patch('realtime.serp_worker.run_serp_campaign', side_effect=run), \
-             patch('realtime.middle_direct.processing_receipts', return_value=receipts), \
+             patch('realtime.middle_ingest.processing_receipts', return_value=receipts), \
              patch('realtime.live_collection.time.sleep'):
             self.runtime.poll(allow_claim=False)
         self.assertEqual(len(passes), 3)
@@ -1393,7 +1572,7 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
             return ('energy: page 3: google web google_proxy_unavailable',)
         receipts = [dict(status='accepted', document_id='doc_saved', version_id='ver_saved')]
         with patch('realtime.serp_worker.run_serp_campaign', side_effect=sample), \
-             patch('realtime.middle_direct.processing_receipts', return_value=receipts):
+             patch('realtime.middle_ingest.processing_receipts', return_value=receipts):
             self.assertTrue(self.runtime.poll(allow_claim=False))
         completion = next(c.args[1] for c in self.collector.post.call_args_list
                           if c.args[0].endswith('/complete'))
@@ -1423,7 +1602,7 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
         self.runtime.accept(task)
         receipts = [dict(status='accepted', document_id='doc_saved', version_id='ver_saved')]
         with patch('realtime.serp_worker.run_serp_campaign') as run, \
-             patch('realtime.middle_direct.processing_receipts', return_value=receipts):
+             patch('realtime.middle_ingest.processing_receipts', return_value=receipts):
             self.assertTrue(self.runtime.poll(allow_claim=False))
             run.assert_not_called()
         self.runtime.deadline_lookup.assert_not_called()
@@ -1465,7 +1644,7 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
         ]
         receipts = [dict(status='accepted', document_id='doc_news', version_id='ver_news')]
         with patch('requests.Session.get', return_value=response) as get, \
-             patch('realtime.middle_direct.processing_receipts', return_value=receipts):
+             patch('realtime.middle_ingest.processing_receipts', return_value=receipts):
             self.assertTrue(runtime.poll(allow_claim=False))
             get.assert_called_once()
         with self.base.connect() as db:
@@ -1607,6 +1786,42 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
         usage = store.usage(account['account_id'])
         self.assertEqual((usage['used'], usage['reserved']), (0, 0))
 
+    def test_customer_cancellation_during_preflight_fences_the_next_upload(self):
+        from realtime.product import ProductStore
+        store = ProductStore(self.dsn)
+        account = store.create_account(dict(name='cancel before upload', monthly_limit=5))
+        owner = store.authenticate(account['api_key'], rate_limit=False)
+        job_id, _ = store.submit(owner, dict(query='energy', provider='middle'), 'cancel-during-validation',
+                                 self.runtime.config)
+        runner = object.__new__(LiveRunner)
+        runner.source, runner.store, runner.config = 'google_web', store, self.runtime.config
+        runner.middle, runner.collector = Mock(), self.collector
+        runner.middle.status.return_value = dict(platform_status='collecting')
+        message = dict(dataset_id='social_media_raw', source=dict(
+            source_platform='google_search', source_name='fixture', source_record_key='event'))
+        state = dict(task=self.task(), middle_query_id='lq_direct', platform_task_ids=['ctask_direct'],
+                     messages=[message], stage='ingest_pending')
+        job = runner.load_step_job(dict(id=job_id))
+        runner.save(job, state)
+        job = runner.load_step_job(job)
+        runner.collector.post.side_effect = lambda path, payload: (
+            dict(receipts=[dict(payload[0], status='unknown')]) if path.endswith('/receipts') else {})
+        runner.collector.preflight_ingest.side_effect = lambda *args, **kwargs: store.cancel(owner['id'], job_id)
+        runner.collector.session.post.return_value = Mock(status_code=200, json=lambda: [dict(receipt_status='queued')])
+        with self.assertRaises(ProductError) as cancelled:
+            runner.advance(job)
+        self.assertEqual(cancelled.exception.code, 'cancelled')
+        runner.collector.preflight_ingest.assert_called_once()
+        runner.collector.session.post.assert_not_called()
+        current = runner.load_step_job(job)
+        self.assertEqual(current['status'], 'cancelled')
+        self.assertEqual(current['response'], state)
+        runner.advance(current)
+        runner.middle.cancel.assert_called_once_with('lq_direct')
+        self.assertEqual(runner.load_step_job(job)['response']['stage'], 'cancelled_synced')
+        usage = store.usage(owner['id'])
+        self.assertEqual((usage['used'], usage['reserved']), (0, 0))
+
     def test_missing_proxy_inventory_releases_website_quota_without_middle_query(self):
         import tempfile
         from pathlib import Path
@@ -1688,7 +1903,7 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
         usage = store.usage(account['account_id'])
         self.assertEqual((usage['used'], usage['reserved']), (0, 1))
 
-    def test_filled_quantity_still_recovers_eligible_pages_before_delivery(self):
+    def test_filled_quantity_stops_without_claiming_unsearched_pages(self):
         task = self.task()
         task['payload']['max_items'] = 3
         self.runtime.accept(task)
@@ -1712,9 +1927,14 @@ class DirectDatabaseTests(SearchDatabaseFixture, unittest.TestCase):
         with patch('realtime.serp_worker.run_serp_campaign', side_effect=collect_pages), \
              patch('realtime.live_collection.time.sleep'):
             messages = self.runtime.collect(state)
-        self.assertEqual(attempts, [(set(), set()), ({1, 2}, set())])
+        self.assertEqual(attempts, [(set(), set())])
         self.assertEqual(len(messages), 3)
         records = [m['content']['platform_payload']['record'] for m in messages]
         self.assertEqual([r['page'] for r in records], [1, 1, 2])
-        self.assertTrue(all(r['collection_coverage']['pages_searched'] == list(range(1, 12)) for r in records))
+        for record in records:
+            coverage = record['collection_coverage']
+            self.assertEqual(coverage['pages_searched'], [1, 2])
+            self.assertEqual(coverage['missing_pages'], list(range(3, 12)))
+            self.assertEqual(coverage['stop_reason'], 'max_items_reached')
+            self.assertFalse(coverage['scope_complete'])
         self.assertTrue(all(r['collection_coverage']['delivered_entities'] == 3 for r in records))

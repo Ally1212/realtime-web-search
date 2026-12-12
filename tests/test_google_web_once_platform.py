@@ -39,6 +39,10 @@ class PlatformHTTPTests(unittest.TestCase):
                 elif self.path=='/v1/documents/bulk':
                     result=[dict(receipt_status='queued',document_id='doc_one',version_id='ver_one')]
                     if owner.mode=='partial':result.append(result[0])
+                    if owner.mode=='estimated':result[0].update(document_id='estimate',version_id='provisional')
+                    if owner.mode=='no_estimate':result=[dict(receipt_status='queued')]
+                    if owner.mode=='blank_estimate':result[0].update(document_id='',version_id='')
+                    if owner.mode=='confirmed':result[0].update(receipt_status='duplicate',version_id='already_pinned')
                 elif self.path=='/v1/ingest/receipts':
                     result=dict(receipts=[dict(**body[0],status='accepted',document_id='doc_one',version_id='ver_one')])
                     if owner.mode=='other_event':result['receipts'][0]['source_record_key']='other'
@@ -96,6 +100,12 @@ class PlatformHTTPTests(unittest.TestCase):
         target=ReadbackTarget('doc_one','ver_one','dataset','google_search')
         with self.assertRaises(DomainError):self.client.readback(target,self.message['content']['platform_payload'])
 
+    def test_confirmed_bulk_version_cannot_be_replaced_by_processing_receipt(self):
+        self.mode='confirmed'
+        acknowledgment=self.client.bulk_once(self.message)
+        with self.assertRaisesRegex(ValueError,'version identity'):
+            self.client.receipt(self.message,acknowledgment)
+
     def test_invalid_origin_or_same_key_is_rejected_without_io(self):
         for origin in ('http://example.com','https://user:password@example.com','https://example.com/path','http://localhost'):
             with self.assertRaises(ValueError):SingleRunPlatform(origin,writer_key='w',consumer_key='r',allow_loopback=True)
@@ -113,15 +123,19 @@ class PlatformHTTPTests(unittest.TestCase):
             def bulk_once(self,message):return owner.client.bulk_once(message)
             def receipt(self,message,ack):return owner.client.receipt(message,ack)
             def readback(self,target,expected):return owner.client.readback(target,expected)
-        adapter=Adapter()
         plan=web_plan(dataset_id='dataset-test',source_name='source',collector_id='collector')
-        with tempfile.TemporaryDirectory() as td:
-            runner=WebOnce(Path(td).resolve()/'journal',plan,adapter)
-            state=runner.advance(authorized_plan_hash=runner.plan_hash)
-            self.assertEqual(state['phase'],'verified')
-            runner.advance(authorized_plan_hash=runner.plan_hash)
-        self.assertEqual(adapter.calls,['source'])
-        self.assertEqual(len(self.calls),5)
+        for mode in ('normal','estimated','no_estimate','blank_estimate'):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as td:
+                self.mode=mode
+                self.calls.clear()
+                adapter=Adapter()
+                runner=WebOnce(Path(td).resolve()/'journal',plan,adapter)
+                state=runner.advance(authorized_plan_hash=runner.plan_hash)
+                self.assertEqual(state['phase'],'verified')
+                self.assertEqual(state['target']['version_id'],'ver_one')
+                runner.advance(authorized_plan_hash=runner.plan_hash)
+                self.assertEqual(adapter.calls,['source'])
+                self.assertEqual(len(self.calls),5)
 
 
 if __name__=='__main__':unittest.main()

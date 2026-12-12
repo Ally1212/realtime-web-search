@@ -25,13 +25,16 @@ from .live_collection import (
     wait_for_web_capacity,
 )
 from .middle_collector import (
-    DEADLINE_ERRORS, collection_deadline, delivery_deadline, image_conditions, live_deadline,
+    DEADLINE_ERRORS, check_claim_agent, collection_deadline, delivery_deadline, image_conditions, live_deadline,
     mark_live_submission,
 )
 from .image_collection_config import DEFAULT_IMAGE_LIMIT, DEEP_IMAGE_DEADLINE_SECONDS
 from .image_backoff import IMAGE_DELIVERY_RESERVE_SECONDS, ImageRateWait, check_image_backoff
-from .image_delivery import image_records, image_upload_batch
-from .middle_ingest import task_spec, link_message, receipt_query, processing_receipts, collector_capabilities, retry_delay, ingest_batches
+from .image_delivery import image_records
+from .middle_ingest import (
+    task_spec, link_message, read_live_receipts, collector_capabilities, retry_delay,
+    confirmed_receipt, defer_live_retry, live_retry_pending, live_upload_batch, upload_live_messages,
+)
 from .middle_keyword_runtime import BoundClient, LeaseLost
 from .middle_platform_client import SOURCE_PLATFORMS
 
@@ -161,7 +164,7 @@ class DirectTasks:
                     AND (sf_middle_direct_tasks.status='running'
                         OR (sf_middle_direct_tasks.status='lease_lost' AND excluded.status='succeeded')))""",
                 (state['task']['id'], self.platform, Jsonb(state), status,
-                 reclaimed or self.lease_capacity is None or state['task'].get('task_type') != 'keyword_search'))
+                 reclaimed or (self.lease_capacity is None and state['task'].get('task_type') == 'keyword_search')))
             if not saved.rowcount:
                 raise LeaseLost()
 
@@ -177,6 +180,7 @@ class DirectTasks:
         if keyword:
             self.keyword_scope(task)
         else:
+            check_claim_agent(task, self.collector.agent_id)
             try:
                 live_deadline(task.get('payload'))
             except ProductError as exc:
@@ -227,10 +231,13 @@ class DirectTasks:
                 for key in ('payload','dataset_id','source_platform','task_type'):
                     if old['state']['task'].get(key) != task.get(key):
                         raise ValueError('Reclaimed task identity differs')
-            if old['status'] in ('running','lease_lost') or keyword and old['status'] == 'failed':
+            if old['status'] in ('running','lease_lost','authorization_denied') or keyword and old['status'] == 'failed':
                 state = old['state']
                 state['task'] = task
                 state.pop('retry_at', None)
+                if old['status'] == 'authorization_denied':
+                    state['stage'] = 'claimed'
+                    state.pop('failure_code', None)
                 if keyword:
                     state['keyword_claim_pending'] = True
                     for failure in state.get('keyword', {}).get('web_failures', {}).values():
@@ -415,7 +422,7 @@ class DirectTasks:
         if source == 'google_web':
             rows, errors = recover_web_pages(rows, errors, spec=spec, state=state, save=lambda: self.save(state),
                                              run=run, read=saved, can_start=lambda: time.time()+5 < stop_at,
-                                             remaining=lambda: stop_at-time.time(), prioritize_coverage=True)
+                                             remaining=lambda: stop_at-time.time(), prioritize_coverage=False)
         cutoff = time.time() >= stop_at
         if cutoff and not errors:
             errors = (state.get('collection_retry_code') or 'search_deadline_exceeded',)
@@ -426,7 +433,7 @@ class DirectTasks:
             check_web_first_page(rows, errors, before_delivery=True)
             wait_for_web_capacity(errors, state=state, count=count, requested=spec['max_items'],
                                   remaining=stop_at-time.time(),
-                                  coverage_pending=bool(pending_web_pages(rows, spec['google_pages'])))
+                                  coverage_pending=False)
         deliver_saved = source == 'google_web' and can_deliver_web_results(
             rows, count, spec['max_items'], collection_finished=cutoff or bool(state.get('web_recovery_stop_reason')))
         check_collection(source, rows, errors, spec['google_pages'], deliver_saved=deliver_saved)
@@ -482,7 +489,6 @@ class DirectTasks:
             finally:
                 with self.keyword_renew_lock:
                     self.active_keyword_id = None
-        from .middle_live_runtime import collection_result
         task = state['task']
         if (self.platform == 'google_images' or
                 (self.platform == 'google_search' and task.get('payload', {}).get('conditions') == image_conditions())):
@@ -492,10 +498,8 @@ class DirectTasks:
         self.pulse(state)
         if max(state.get('image_retry_at', 0), state.get('web_rate_retry_at', 0)) > time.time():
             return
-        retry_at = state.get('completion_retry_at')
-        if retry_at and datetime.fromisoformat(retry_at) > datetime.now(timezone.utc):
+        if live_retry_pending(state, datetime.now(timezone.utc)):
             return
-        state.pop('completion_retry_at', None)
         if state.get('failure_pending'):
             self.collector.post('/v1/collection/tasks/'+task['id']+'/fail',dict(agent_id=self.collector.agent_id,message=state.get('failure_message','SearchFlow direct collection rejected or failed'),retry=False))
             self.save(state,'failed')
@@ -543,23 +547,32 @@ class DirectTasks:
             state['stage'] = 'ingest_pending'
             self.save(state)
             self.stop(state)
+        try:
+            self.deliver(state, hard_deadline)
+        except (RuntimeError, ProductError, requests.RequestException) as exc:
+            if not defer_live_retry(state, exc, datetime.now(timezone.utc)):
+                raise
+            if self.platform == 'google_news' and state.get('completion_retry_at'):
+                state['completion_conflict'] = dict(status=409, code='live_results_pending')
+            self.save(state)
+
+    def deliver(self, state, hard_deadline):
+        from .middle_live_runtime import collection_result
+        task = state['task']
         delivery_deadline(state, clock=time.time())
-        rows = [dict(payload=m,dataset_id=m['dataset_id'],record_key=m['source']['source_record_key']) for m in state['messages']]
         if 'maps_context' in state:
             from .middle_maps_collector import persist_places
             def before_submit():
                 mark_live_submission(state, clock=time.time())
                 self.save(state)
             receipts = persist_places(self.collector, state['messages'],
-                                      allow_submit=time.time() < hard_deadline, before_submit=before_submit)
+                                      allow_submit=time.time() < hard_deadline, before_submit=before_submit,
+                                      state=state, save=lambda: self.save(state))
             if receipts is None:
                 return
         else:
-            receipts = []
             batch_size = getattr(getattr(self, 'config', None), 'whale_ingest_batch_size', 50)
-            for chunk in ingest_batches(rows, batch_size):
-                receipts += processing_receipts(
-                    chunk, self.collector.post('/v1/ingest/receipts', [receipt_query(r) for r in chunk]))
+            receipts = read_live_receipts(self.collector, state, batch_size, lambda: self.save(state))
         if any(r['status'] == 'failed' for r in receipts):
             raise ValueError('Persistence failed')
         if any(r['status'] == 'unknown' for r in receipts):
@@ -568,17 +581,13 @@ class DirectTasks:
             def before_submit():
                 mark_live_submission(state, clock=time.time())
                 self.save(state)
+            batch = live_upload_batch(state, receipts)
             if self.platform == 'google_maps':
-                self.collector.upload_realtime(state['messages'], before_submit=before_submit)
+                self.collector.upload_realtime(batch, before_submit=before_submit)
             else:
-                batch = image_upload_batch(state['messages'], receipts) if 'image_partial' in state else state['messages']
-                self.collector.preflight_ingest(batch, ingest_class='realtime')
-                before_submit()
-                r = self.collector.session.post(self.collector.base_url+'/v1/documents/bulk',json=batch,headers={'Authorization':'Bearer '+self.config.whale_collector_api_key,'X-Ingest-Class':'realtime'},timeout=20,allow_redirects=False)
-                if r.status_code not in (200,202):
-                    error = RuntimeError('Ingest transport unconfirmed'); error.status_code=r.status_code; raise error
+                upload_live_messages(self.collector, self.config, batch, before_submit=before_submit)
             return
-        if any(r['status'] not in ('accepted','duplicate') or not r.get('document_id') or not r.get('version_id') for r in receipts):
+        if not all(map(confirmed_receipt, receipts)):
             return
         state['receipts'] = receipts
         state['stage'] = 'completion_pending'
@@ -587,7 +596,7 @@ class DirectTasks:
         delivery_deadline(state, clock=time.time())
         completion = dict(
             agent_id=self.collector.agent_id,
-            collected_count=len(rows),
+            collected_count=len(state['messages']),
             ingested_count=sum(r['status'] == 'accepted' for r in receipts),
             duplicate_count=sum(r['status'] == 'duplicate' for r in receipts),
             result=collection_result(state, list(dict.fromkeys(r['document_id'] for r in receipts))),
@@ -595,19 +604,12 @@ class DirectTasks:
         try:
             self.collector.post('/v1/collection/tasks/'+task['id']+'/complete', completion)
         except (RuntimeError, ProductError) as exc:
-            code = getattr(exc, 'whale_code', '')
-            if getattr(exc, 'status_code', None) != 409 or code == 'task_lease_lost':
-                raise
-            now = datetime.now(timezone.utc)
-            delay = retry_delay(2, getattr(exc, 'whale_retry_after', None), minimum=5, now=now)
-            state['completion_retry_at'] = (now + timedelta(seconds=delay)).isoformat()
-            self.save(state)
-            LOG.info('direct completion deferred platform=%s task=%s code=%s',
-                     self.platform, task['id'], code or 'unknown_conflict')
-            return
+            if getattr(exc, 'status_code', None) == 400:
+                raise ProductError('middle_completion_invalid', '中台完成校验失败，已停止重试', 503) from None
+            raise
         state['stage'] = 'succeeded'
         self.save(state,'succeeded')
-        LOG.info('direct task completed platform=%s task=%s documents=%s',self.platform,task['id'],len(rows))
+        LOG.info('direct task completed platform=%s task=%s documents=%s',self.platform,task['id'],len(receipts))
 
     def advance_keyword(self, state):
         import requests
@@ -636,6 +638,7 @@ class DirectTasks:
         retired_images = not image_collection_enabled()
         return db.execute("""SELECT state FROM sf_middle_direct_tasks WHERE source_platform=%s
             AND status='running'
+            AND coalesce(state #>> '{task,leased_by}', '') IN ('', %s)
             AND (coalesce((state->>'retry_at')::timestamptz, now()) <= now()
                  OR state #>> '{task,task_type}' = 'keyword_search'
                  OR (%s AND state->>'stage' = 'waiting_for_collection'
@@ -643,9 +646,23 @@ class DirectTasks:
                  OR (%s AND state #> '{task,payload,conditions}' = %s))
             ORDER BY (%s AND state #> '{task,payload,conditions}' = %s) DESC NULLS LAST,
                      (coalesce((state->>'retry_at')::timestamptz, now()) > now()),
-                     updated_at, task_id LIMIT 1""", (self.platform, self.platform in ('google_news', 'google_trends'),
+                     updated_at, task_id LIMIT 1""", (self.platform, self.collector.agent_id,
+                                                     self.platform in ('google_news', 'google_trends'),
                                                      retired_images, Jsonb(image_conditions()),
                                                      retired_images, Jsonb(image_conditions()))).fetchone()
+
+    def owned_task(self, db, task_id):
+        row = db.execute("""SELECT state FROM sf_middle_direct_tasks WHERE task_id=%s
+            AND source_platform=%s AND status='running'""", (task_id, self.platform)).fetchone()
+        if row and row['state']['task'].get('leased_by') not in (None, '', self.collector.agent_id):
+            return None
+        return row
+
+    def has_running_task(self, db, *, live_only=False):
+        return db.execute("""SELECT 1 FROM sf_middle_direct_tasks WHERE source_platform=%s
+            AND status='running' AND coalesce(state #>> '{task,leased_by}', '') IN ('', %s)
+            AND (NOT %s OR state #>> '{task,task_type}'='live_query') LIMIT 1""",
+            (self.platform, self.collector.agent_id, live_only)).fetchone() is not None
 
     def has_ready(self):
         with self.base.connect() as db:
@@ -674,8 +691,7 @@ class DirectTasks:
         supported = self.config.whale_supported_task_types if self.config is not None else ('live_query',)
         types = []
         with self.base.connect() as db:
-            live = db.execute("""SELECT 1 FROM sf_middle_direct_tasks WHERE source_platform=%s
-                AND status='running' AND state #>> '{task,task_type}'='live_query' LIMIT 1""", (self.platform,)).fetchone()
+            live = self.has_running_task(db, live_only=True)
         if 'live_query' in supported and not live:
             types.append('live_query')
         if self.lease_capacity is not None and 'keyword_search' in supported:
@@ -692,14 +708,10 @@ class DirectTasks:
         if self.platform == 'google_images' or getattr(self, 'source', None) == 'google_images':
             allow_claim = False
         with self.base.connect() as db:
-            row = (db.execute("""SELECT state FROM sf_middle_direct_tasks WHERE task_id=%s
-                AND source_platform=%s AND status='running'""", (task_id, self.platform)).fetchone()
-                if task_id is not None else self.ready_task(db))
+            row = self.owned_task(db, task_id) if task_id is not None else self.ready_task(db)
             if not row and allow_claim:
                 # A deferred task still owns the collector's platform lease.
-                allow_claim = not db.execute("""SELECT 1 FROM sf_middle_direct_tasks
-                    WHERE source_platform=%s AND status='running' LIMIT 1
-                    """, (self.platform,)).fetchone()
+                allow_claim = not self.has_running_task(db)
         if not row and allow_claim:
             types = ['live_query']
             if self.config is not None:
@@ -707,7 +719,7 @@ class DirectTasks:
             claimed = self.claim(types)
             if claimed:
                 with self.base.connect() as db:
-                    row = db.execute('SELECT state FROM sf_middle_direct_tasks WHERE task_id=%s', (claimed,)).fetchone()
+                    row = self.owned_task(db, claimed)
         if not row:
             return False
         state = row['state']
@@ -732,7 +744,8 @@ class DirectTasks:
                 self.pulse(state)
                 self.save(state)
                 return False
-            if keyword and self.lease_capacity is not None:
+            if (keyword and self.lease_capacity is not None
+                    or state.get('delivery_retry_at') or state.get('completion_retry_at')):
                 with self.base.connect() as db:
                     db.execute("""UPDATE sf_middle_direct_tasks SET updated_at=now()
                         WHERE task_id=%s AND status='running'""", (state['task']['id'],))
@@ -751,7 +764,9 @@ class DirectTasks:
                 self.save(state)
                 return False
             if isinstance(exc, LeaseLost):
-                if keyword and self.lease_capacity is not None:
+                if not keyword:
+                    return False
+                if self.lease_capacity is not None:
                     self.mark_keyword_lease_lost(state['task'])
                 else:
                     state['stage'] = 'lease_lost'
@@ -759,6 +774,11 @@ class DirectTasks:
                 return True
             code = getattr(exc,'code','')
             status = getattr(exc,'status_code',None)
+            if not keyword and (status in (401, 403) or code == 'middle_entitlement_denied'):
+                self.stop(state)
+                state.update(stage='authorization_denied', failure_code='middle_entitlement_denied')
+                self.save(state, 'authorization_denied')
+                return True
             deadline = state.get('collection_deadline_at')
             search_rate_limited = code == 'upstream_rate_limited' and self.platform == 'google_search'
             retry_at = time.time() + retry_interval(code)
@@ -777,7 +797,8 @@ class DirectTasks:
             invalid_task = code in ('middle_claim_mismatch', 'middle_conditions_mismatch',
                                     'invalid_parameter', 'invalid_query', 'invalid_trends_conditions',
                                     'image_max_items_exceeded', 'google_images_retired', 'middle_ingest_rejected',
-                                    'middle_entitlement_denied', *DEADLINE_ERRORS)
+                                    'middle_completion_invalid',
+                                    'live_results_evidence_invalid', *DEADLINE_ERRORS)
             if upstream_failed or invalid_task or (isinstance(exc,(ValueError,KeyError,TypeError)) and not isinstance(exc,ProductError)) or (code.startswith('maps_') and code not in ('maps_geocoder_unavailable',)) or code == 'middle_controlled':
                 self.stop(state)
                 if code != 'middle_controlled':

@@ -77,7 +77,7 @@ class DomainLabelsTests(unittest.TestCase):
             campaign_id=row['campaign_id'], status='running')
         runner.links.connect.return_value.__enter__.return_value.execute.return_value.fetchall.return_value = [row]
         job = dict(id='job', parameters={'query': 'battery'}, deadline_at=self.clock - timedelta(seconds=1))
-        state = dict(task={'payload': {'max_items': 1}}, platform_task_ids=['task'])
+        state = dict(task={'payload': {'max_items': 1, 'deadline_at': '2099-01-01T00:00:00Z'}}, platform_task_ids=['task'])
         with patch.object(self.runtime, 'task_spec', return_value=spec), \
              patch.object(self.runtime, 'selected_pages', return_value=[(row, [item], row)]), \
              patch.object(self.runtime, 'combined_observation', return_value=record), \
@@ -92,7 +92,7 @@ class DomainLabelsTests(unittest.TestCase):
         direct.source, direct.platform, direct.config = 'google_web', 'google_search', config
         direct.base, direct.save = MagicMock(), Mock()
         direct.base.connect.return_value.__enter__.return_value.execute.return_value.fetchall.return_value = [row]
-        state = dict(task={'id': 'task', 'payload': {'live_query_id': 'lq_test'}},
+        state = dict(task={'id': 'task', 'payload': {'live_query_id': 'lq_test', 'deadline_at': '2099-01-01T00:00:00Z'}},
                      web_hard_deadline_at=0, collection_deadline_at=0)
         with patch.object(self.direct, 'task_spec', return_value=spec), \
              patch.object(self.runtime, 'selected_pages', return_value=[(row, [item], row)]), \

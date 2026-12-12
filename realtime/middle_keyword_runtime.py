@@ -16,7 +16,9 @@ from time import monotonic, sleep, time
 import requests
 
 from .keyword_serp_snapshot import task_snapshot
-from .middle_ingest import WhaleLinkClient, canonical_hash, ingest_batches, processing_receipts, receipt_query, retry_delay
+from .middle_ingest import (
+    WhaleLinkClient, canonical_hash, confirmed_receipt, ingest_batches, processing_receipts, receipt_query, retry_delay,
+)
 from .middle_keyword import (
     CURSOR_PREFIX, IDENTIFIER, PLATFORM, PLATFORMS, TASK_TYPE, VALIDATION_DATASET, KeywordTask, KeywordTaskDeferred, KeywordTaskError,
     build_message, keyword_capabilities, read_news, scan, timestamp,
@@ -436,6 +438,11 @@ class Runner:
         try:
             results = self.client.post('/v1/documents/bulk', [row['payload'] for row in rows])
         except (RuntimeError, ProductError) as exc:
+            if getattr(exc, 'status_code', None) == 413 and len(rows) > 1:
+                middle = len(rows) // 2
+                self.submit(state, rows[:middle], pulse)
+                self.submit(state, rows[middle:], pulse)
+                return
             if getattr(exc, 'status_code', None) in (400, 413, 422):
                 raise KeywordTaskError('keyword_ingest_rejected') from None
             raise
@@ -456,12 +463,10 @@ class Runner:
 
     @staticmethod
     def confirmed(row):
-        receipt = row.get('receipt') or {}
-        return (receipt.get('status') in FINAL_STATUSES
-                and receipt.get('document_id') and receipt.get('version_id'))
+        return confirmed_receipt(row.get('receipt') or {})
 
     def poll_receipts(self, state, rows, pulse):
-        for batch in ingest_batches(rows):
+        for batch in ingest_batches(rows, item_payload=receipt_query):
             pulse()
             receipts = processing_receipts(batch, self.client.post(
                 '/v1/ingest/receipts', [receipt_query(row) for row in batch],
@@ -486,8 +491,8 @@ class Runner:
                 if status != 'unknown' or not row.get('admitted'):
                     row['receipt'] = receipt
             self.journal.save(state)
-            if uploads:
-                self.submit(state, uploads, pulse)
+            for chunk in ingest_batches(uploads, item_payload=lambda row: row['payload']):
+                self.submit(state, chunk, pulse)
 
     def persist(self, state, pulse):
         deadline = None if self.persistence_timeout is None else monotonic() + self.persistence_timeout

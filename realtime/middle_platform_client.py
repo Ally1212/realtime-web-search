@@ -17,6 +17,7 @@ from urllib.parse import quote, urlencode
 import requests
 
 from .google_whale_readback import WhaleReadbackClient
+from .middle_retry import retry_after_seconds
 from .product import ProductError
 from .image_collection_config import DEFAULT_IMAGE_LIMIT, image_max_items, DEEP_IMAGE_DEADLINE_SECONDS
 from .serp_console import REGIONS
@@ -31,6 +32,62 @@ def _identifier(value):
     if not isinstance(value, str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,256}', value):
         raise ProductError('invalid_parameter', '中台资源编号无效')
     return value
+
+
+def poll_live_status(state, fetch, *, renew=None):
+    """Keep an active Collector lease alive while Consumer requests are throttled."""
+    try:
+        status = fetch()
+    except ProductError as error:
+        if (renew is None or not state.get('task') or not getattr(error, 'retry_after', None)
+                or error.code not in ('middle_rate_limited', 'middle_unavailable')):
+            raise
+        from .middle_collector import delivery_deadline
+        try:
+            delivery_deadline(state)
+        except ProductError:
+            raise error from None
+        renew()
+        return None
+    for key in ('middle_query_id', 'platform_task_ids'):
+        if key in status and status[key] != state.get(key):
+            raise ProductError('middle_snapshot_mismatch', '中台状态与原查询或采集任务不匹配', 502)
+    return status
+
+
+def verify_live_results(client, query_id, receipts):
+    """Match every Consumer page before independently reading the fixed payloads."""
+    remaining = {}
+    for receipt in receipts:
+        document_id = _identifier(receipt.get('document_id'))
+        version_id = _identifier(receipt.get('version_id'))
+        if remaining.setdefault(document_id, version_id) != version_id:
+            raise ProductError('middle_snapshot_mismatch', '同一文档的固定版本回执冲突', 502)
+    cursor, seen = None, set()
+    while True:
+        page = client.results_page(query_id, cursor=cursor, limit=100)
+        if page.get('version_binding', 'pinned') != 'pinned':
+            raise ProductError('middle_snapshot_mismatch', '中台实时结果未绑定固定版本', 502)
+        for item in page['items']:
+            document = item['document']
+            document_id = document.get('id', document.get('ID'))
+            if document_id not in remaining:
+                raise ProductError('middle_snapshot_mismatch', '中台实时查询出现额外或重复文档', 502)
+            version_id = remaining.pop(document_id)
+            if 'current_version' in item:
+                version = item['current_version']
+                if (not isinstance(version, dict)
+                        or version.get('document_id', version.get('DocumentID')) != document_id
+                        or version.get('version_id', version.get('VersionID')) != version_id):
+                    raise ProductError('middle_snapshot_mismatch', '中台实时结果与回执的固定版本不一致', 502)
+        cursor = page.get('next_cursor')
+        if not cursor:
+            break
+        if cursor in seen or not page['items']:
+            raise ProductError('middle_snapshot_mismatch', '中台实时查询分页异常', 502)
+        seen.add(cursor)
+    if remaining:
+        raise ProductError('middle_snapshot_mismatch', '中台实时查询缺少回执对应的文档', 502)
 
 
 def web_request(payload, *, dataset_id='social_media_raw'):
@@ -108,7 +165,18 @@ class MiddlePlatformClient:
         self.dataset_id = _identifier(dataset_id)
         self._session = session or requests.Session()
         self._next_request_at = 0.0
+        self._retry_not_before = 0.0
+        self._retry_status = 429
+        self._fallback_delay = 5
         self._request_lock = threading.Lock()
+
+    def _deferred(self, remaining):
+        if self._retry_status == 429:
+            error = ProductError('middle_rate_limited', '中台请求频率或并发已达上限', 429)
+        else:
+            error = ProductError('middle_unavailable', '中台暂不可用，请稍后重试', 503)
+        error.retry_after = remaining
+        return error
 
     def _request(self, method, path, *, payload=None, idem=None):
         headers = {'Authorization': 'Bearer ' + self._key, 'Accept': 'application/json'}
@@ -118,12 +186,30 @@ class MiddlePlatformClient:
             headers['Idempotency-Key'] = idem
         try:
             with self._request_lock:
-                delay = self._next_request_at - time.monotonic()
+                current = time.monotonic()
+                if current < self._retry_not_before:
+                    raise self._deferred(self._retry_not_before - current)
+                delay = self._next_request_at - current
                 if delay > 0:
                     time.sleep(delay)
                 self._next_request_at = time.monotonic() + 2.1
                 response = self._session.request(method, self.base_url + path, headers=headers,
                                                  json=payload, timeout=20, allow_redirects=False)
+                if response.status_code == 429 and self.source_platform == 'google_maps':
+                    try:
+                        detail = response.json()
+                    except ValueError:
+                        detail = None
+                    if isinstance(detail, dict) and detail.get('code') == 'quota_exceeded':
+                        raise ProductError('middle_daily_quota_exceeded',
+                                           '中台 Maps 当日条目额度不足，请调整额度或等下一配额日再提交', 429)
+                if response.status_code in (429, 503):
+                    retry_after = retry_after_seconds(response.headers.get('Retry-After')) or self._fallback_delay
+                    self._fallback_delay = min(60, self._fallback_delay * 2)
+                    self._retry_status = response.status_code
+                    self._retry_not_before = time.monotonic() + retry_after
+                    raise self._deferred(retry_after)
+                self._fallback_delay = 5
         except requests.RequestException:
             raise ProductError('middle_transport_unknown',
                                '中台暂未响应；重试提交必须沿用原幂等编号', 503) from None
@@ -133,16 +219,7 @@ class MiddlePlatformClient:
             403: ('middle_entitlement_denied', '中台尚未授权此数据集的 Google 实时查询', 503),
             404: ('not_found', '中台请求不存在或无权访问', 404),
             409: ('middle_not_ready', '中台结果尚未准备完成或幂等参数冲突', 409),
-            429: ('middle_rate_limited', '中台请求频率或并发已达上限', 429),
         }
-        if response.status_code == 429 and self.source_platform == 'google_maps':
-            try:
-                detail = response.json()
-            except ValueError:
-                detail = None
-            if isinstance(detail, dict) and detail.get('code') == 'quota_exceeded':
-                raise ProductError('middle_daily_quota_exceeded',
-                                   '中台 Maps 当日条目额度不足，请调整额度或等下一配额日再提交', 429)
         if response.status_code in failures:
             code, message, status = failures[response.status_code]
             raise ProductError(code, message, status)

@@ -217,7 +217,7 @@ class ImagesDatabaseTests(unittest.TestCase):
         from unittest.mock import Mock
         from realtime.middle_direct import DirectTasks
         from realtime.middle_collector import image_conditions
-        collector = Mock()
+        collector = Mock(agent_id='image-test-agent')
         runner = DirectTasks(self.base, collector, source='google_web',
                              config=Config(database_url=self.dsn, default_proxy_profile='direct'))
         state = dict(task={'id': 'ctask_old', 'payload': {'conditions': image_conditions()}},
@@ -238,7 +238,7 @@ class ImagesDatabaseTests(unittest.TestCase):
         from unittest.mock import Mock
         from realtime.middle_collector import image_conditions
         from realtime.middle_direct import DirectTasks
-        runner = DirectTasks(self.base, Mock(), source='google_web',
+        runner = DirectTasks(self.base, Mock(agent_id='image-test-agent'), source='google_web',
                              config=Config(database_url=self.dsn, default_proxy_profile='direct'))
         delayed = dict(task={'id': 'ctask_image', 'payload': {'conditions': image_conditions()}},
                        retry_at=(datetime.now(timezone.utc) + timedelta(hours=1)).isoformat())

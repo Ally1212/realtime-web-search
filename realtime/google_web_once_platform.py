@@ -98,10 +98,13 @@ class SingleRunPlatform:
                 or reply[0].get('receipt_status') not in {'queued','accepted','duplicate'}):
             raise PlatformCallError()
         result=reply[0]
-        if any(not isinstance(result.get(k),str) or not result[k] or len(result[k])>256
-                for k in ('document_id','version_id')):
+        identifiers = ('document_id', 'version_id')
+        status = result['receipt_status']
+        if any(not isinstance(result.get(key), str) or len(result[key]) > 256
+               or (status != 'queued' and not result[key].strip())
+               for key in identifiers if status != 'queued' or key in result):
             raise PlatformCallError()
-        return {k:result[k] for k in ('document_id','version_id')}
+        return dict(status=status, **{key: result[key] for key in identifiers if key in result})
 
     def receipt(self, message, acknowledgment):
         row=dict(payload=message,dataset_id=message['dataset_id'],

@@ -4,7 +4,7 @@ from realtime.middle_direct import maps_parameters
 
 
 def task(**changes):
-    payload=dict(resource_kind='content',query='coffee in Seattle',region='',language='',max_items=2,live_query_id='lq_seattle',url='',external_id='')
+    payload=dict(resource_kind='content',query='coffee in Seattle',region='',language='',max_items=2,live_query_id='lq_seattle',url='',external_id='',deadline_at='2099-01-01T00:00:00Z')
     payload.update(changes)
     return dict(id='ctask_seattle',task_type='live_query',dataset_id='google_maps_raw',source_platform='google_maps',required_capabilities=['identity','title'],payload=payload)
 
@@ -128,7 +128,8 @@ class MapsLocationTests(unittest.TestCase):
         runtime.stop = Mock()
         runtime.collector = Mock(agent_id='collector')
         rows=[dict(title='Seattle cafe '+str(i),data_id='id:'+str(i),latitude=47.6038+i*.001,longitude=-122.3300,address='Seattle, WA') for i in range(24)]
-        def search(p):
+        def search(p, *, deadline_at):
+            self.assertEqual(deadline_at.isoformat(), '2099-01-01T00:00:00+00:00')
             self.assertEqual(p['location'],{'lat':47.6038321,'lng':-122.3300620})
             return dict(raw_response=rows,places=normalize(rows,p),provider='gosom',provider_version='1.18.2',ordering='distance',response_hash=hashlib.sha256(json.dumps(rows,ensure_ascii=False,sort_keys=True).encode()).hexdigest())
         runtime.search=Mock(side_effect=search)
@@ -149,12 +150,19 @@ class MapsLocationTests(unittest.TestCase):
             return {}
 
         runtime.collector.post.side_effect = post
-        runtime.collector.upload_realtime.side_effect = uploaded.extend
+        def upload(messages, *, before_submit=None):
+            if before_submit is not None:
+                before_submit()
+            uploaded.extend(messages)
+
+        runtime.collector.upload_realtime.side_effect = upload
         with patch('realtime.maps_location.resolve',return_value=resolution) as call:
             runtime.advance(state)
             self.assertFalse(completions)
             runtime.advance(state)
-        call.assert_called_once_with('Seattle',region='',language='en')
+        from datetime import datetime, timezone
+        call.assert_called_once_with('Seattle',region='',language='en',
+                                     deadline_at=datetime(2099, 1, 1, tzinfo=timezone.utc))
         runtime.search.assert_called_once()
         self.assertEqual(len(uploaded), 20)
         self.assertEqual(len({m['content']['external_content_id'] for m in uploaded}), 20)

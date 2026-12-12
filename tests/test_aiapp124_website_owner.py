@@ -23,7 +23,7 @@ class WebsiteOwnershipTests(unittest.TestCase):
         self.task = dict(id='task', task_type='live_query', dataset_id=self.runner.config.whale_dataset_id,
                          source_platform='google_search', required_capabilities=['identity', 'title'],
                          payload=dict(query='battery', region='US', language='en', max_items=20,
-                                      live_query_id='lq_test', resource_kind='content'))
+                                      live_query_id='lq_test', resource_kind='content', deadline_at='2099-01-01T00:00:00Z'))
 
     def row(self, status):
         return dict(id='website-job', status=status, response=dict(middle_query_id='lq_test'),

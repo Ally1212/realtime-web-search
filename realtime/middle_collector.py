@@ -11,6 +11,11 @@ DEADLINE_ERRORS = ('deadline_missing', 'deadline_invalid', 'deadline_exceeded')
 PERSISTENCE_GRACE_SECONDS = 120
 
 
+def check_claim_agent(task, agent_id):
+    if task.get('leased_by') not in (None, '', agent_id):
+        raise ValueError('Claim belongs to another collector agent')
+
+
 def live_deadline(payload):
     if not isinstance(payload, dict) or 'deadline_at' not in payload:
         raise ProductError('deadline_missing', '中台实时任务缺少截止时间', 400)

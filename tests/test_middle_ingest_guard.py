@@ -71,6 +71,30 @@ def test_unavailable_backlog_does_not_trigger_fast_polling():
     session.post.assert_not_called()
 
 
+@pytest.mark.parametrize('failure', ['backlog', 'validation'])
+def test_retry_after_keeps_other_workers_out_of_only_the_affected_class(failure):
+    guard, session = IngestGuard(), Mock()
+    busy = response({}, 429)
+    busy.headers['Retry-After'] = '45'
+    normal = response(admission())
+    session.get.side_effect = [busy if failure == 'backlog' else normal, response(admission('realtime')), normal]
+    valid = response({'valid': True})
+    session.post.side_effect = [busy, valid, valid] if failure == 'validation' else [valid, valid]
+    with patch('realtime.middle_ingest_guard.time.monotonic', return_value=100) as clock:
+        with pytest.raises(ProductError):
+            guard.check(session, 'https://middle.test', 'fixture-key', [{}], 'normal')
+        clock.return_value = 110
+        with pytest.raises(ProductError) as error:
+            guard.check(session, 'https://middle.test', 'fixture-key', [{}], 'normal')
+        assert error.value.code == 'middle_ingest_backpressure'
+        assert error.value.retry_after >= 35
+        assert session.get.call_count == 1
+        guard.check(session, 'https://middle.test', 'fixture-key', [{}], 'realtime')
+        clock.return_value = 151
+        guard.check(session, 'https://middle.test', 'fixture-key', [{}], 'normal')
+    assert session.get.call_count == 3
+
+
 def test_rejection_preserves_safe_indices_codes_and_fields_without_echoing_values():
     guard, session = IngestGuard(), Mock()
     session.get.return_value = response(admission())

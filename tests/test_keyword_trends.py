@@ -28,6 +28,7 @@ class KeywordContractTests(unittest.TestCase):
         self.assertEqual(parameters(dict(query='OpenAI',source='google_trends'))['trends_mode'],'keyword')
         payload={k:v for k,v in request.items() if k not in ('source_platforms','dataset_id','deadline_seconds')}
         payload['live_query_id']='lq_keyword'
+        payload['deadline_at'] = '2099-01-01T00:00:00Z'
         c=replace(Config(),whale_source_platform='google_trends',whale_supported_task_types=('live_query',))
         spec=task_spec(dict(task_type='live_query',source_platform='google_trends',dataset_id=c.whale_dataset_id,payload=payload),c)
         self.assertEqual(spec['options']['trends_mode'],'keyword')
